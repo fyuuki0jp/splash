@@ -278,7 +278,8 @@ StreamedMemoryResult planParts(const StreamedMemoryInputs &in, const Part &exper
   // stream (kvWindowFloorBlocks).
   // The allowance's K/V capacity, in pages.
   const auto allowancePages = [&](bool streaming) {
-    const uint64_t cap = std::min<uint64_t>(in.windowTokens, kResidentAllowanceTokens);
+    const uint64_t residentCap = in.residentAllowanceTokens ? in.residentAllowanceTokens : kResidentAllowanceTokens;
+    const uint64_t cap = std::min<uint64_t>(in.windowTokens, residentCap);
     const uint64_t requested = in.requestedContextTokens;
     const uint64_t tokens = !requested ? cap : spill.enabled ? std::min(cap, requested) : requested;
     const uint32_t floorBlocks = kvWindowFloorBlocks(layout, streaming ? in.groupPages : 0);

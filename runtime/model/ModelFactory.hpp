@@ -53,6 +53,7 @@ struct ModelLoadOptions final {
   uint64_t expertMemoryBytes = 0;
   uint64_t expertFloorBytes = 0;
   double expertFloorShare = kExpertFloorShare;
+  uint32_t expertCycleRows = 0;
   std::shared_ptr<SsdReaders> readers;
   gguf::Float16Weights weights = gguf::Float16Weights::Published;
 };
@@ -148,6 +149,10 @@ struct RuntimeContext final {
   // The lanes its arenas hold, the most requests it runs at once, as its
   // start chose them (QwenTargetGeometry::lanes).
   uint32_t lanes = ExecutionLimits::defaultLanes;
+  // Optional prefill group chunks (0 = default) and context ceiling (0 = full
+  // model window) for sizing runtime scratch to the served configuration.
+  uint32_t prefillChunks = 0;
+  uint32_t maxContextTokens = 0;
 };
 
 // What the step costs a start's decode warmups measure follow
@@ -223,8 +228,13 @@ struct StreamedParts final {
   bool experts = false;
   uint64_t tableRowBytes = 0;
   bool kv = false;
+  // Optional prefill group chunks (0 = kPrefillGroupChunks when experts || kv)
+  // and context ceiling (0 = full model window) for sizing QSA scratch.
+  uint32_t prefillChunks = 0;
+  uint32_t maxContextTokens = 0;
 
-  [[nodiscard]] static StreamedParts loaded(const LoadedModel &model, bool kv = false) noexcept;
+  [[nodiscard]] static StreamedParts loaded(const LoadedModel &model, bool kv = false, uint32_t prefillChunks = 0,
+                                            uint32_t maxContextTokens = 0) noexcept;
 };
 // The lane state and arenas of `model`'s geometry with `parts` streaming,
 // whatever streams of it as it loaded, of a runtime of `lanes` lanes

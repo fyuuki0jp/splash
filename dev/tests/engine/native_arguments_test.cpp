@@ -200,6 +200,10 @@ void testServerCommandLines(const char *path) {
       // Auto is the engine's default, which the server leaves out.
       {"expert_memory_auto", [](NativeArguments &) {}},
       {"sparse_kv_memory", [](NativeArguments &read) { read.sparseKvMemory = 1200 * (kGiB >> 10); }},
+      {"prefill_chunks", [](NativeArguments &read) { read.prefillChunks = 1; }},
+      {"prefill_chunks_auto", [](NativeArguments &) {}},
+      {"resident_kv_context", [](NativeArguments &read) { read.residentKvTokens = 16384; }},
+      {"resident_kv_context_auto", [](NativeArguments &) {}},
   };
   // Every field but the model inspected from the directory, whose RoPE
   // scaling MAX_CONTEXT sets.
@@ -224,7 +228,8 @@ void testServerCommandLines(const char *path) {
            read.expertMemory == meant.expertMemory && read.sparseKvMemory == meant.sparseKvMemory &&
            read.kvSpillAlways == meant.kvSpillAlways &&
            read.verifyRows == meant.verifyRows && read.int8Activations == meant.int8Activations &&
-           read.weights == meant.weights && read.lanes == meant.lanes;
+           read.weights == meant.weights && read.lanes == meant.lanes &&
+           read.prefillChunks == meant.prefillChunks && read.residentKvTokens == meant.residentKvTokens;
   };
   const auto golden = readGolden(path);
   require(golden.size() == changes.size(),

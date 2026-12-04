@@ -586,6 +586,10 @@ struct Runtime::Impl {
   std::optional<VerifyBudget> verifyBudget;
   std::optional<StepCosts> stepCosts;
   std::optional<CostLine> costLine;
+  // Cycles right after a multi-token prefill read into a store whose decode
+  // experts the prefill swept out; holding them out of CostLine keeps its
+  // slope from spiking and starving DFlash verification for 31 cycles.
+  uint32_t postPrefillColdCycles = 0;
   // Keeping the step costs this start measures on this Mac, beside those
   // earlier starts did (RuntimeContext::recallStepCosts).
   std::function<void(uint32_t lanes, std::string_view line)> rememberStepCosts;
@@ -772,7 +776,9 @@ struct Runtime::Impl {
       : backend(value.backend),
         model(value.model),
         geometry(RuntimeGeometry::from(value.model, value.kvPages.layout().format, value.stateStorage.layout().target,
-                                       StreamedParts::loaded(value.model, value.blockCache != nullptr), value.lanes)),
+                                       StreamedParts::loaded(value.model, value.blockCache != nullptr,
+                                                             value.prefillChunks, value.maxContextTokens),
+                                       value.lanes)),
         operators(value.operators),
         kvPages(value.kvPages),
         states(value.stateStorage),
@@ -815,7 +821,7 @@ struct Runtime::Impl {
       moe.emplace(geometry.target.moeShape(), geometry.target.moeRouterFormat);
     mostStepRows = geometry.target.stepRows();
     if (model.expertStore())
-      mostStepRows = std::min(mostStepRows, ExpertStore::cycleRows());
+      mostStepRows = std::min(mostStepRows, model.expertStore()->maxCycleRows());
     const ops::DecodeRowKernels rowKernels = std::visit([](const auto &layout) {
       return ops::DecodeRowKernels{.messageGates = layout.messageGates(),
                                    .blockResidualMixes = layout.blockResidualMixes(),
@@ -2130,7 +2136,7 @@ struct Runtime::Impl {
   // Neural Engine's split stopped. The chunk's inputs are written for that
   // history; the next prompt writes its own.
   void prepareLongestPrefill(const Request &entry, uint32_t rows) {
-    const uint32_t context = geometry.target.contextTokens(), history = context - rows;
+    const uint32_t context = geometry.target.qsaContextTokens(), history = context - rows;
     const std::vector<uint32_t> tokens(context);
     const std::vector<uint32_t> pages((context + kv::kPageTokens - 1) / kv::kPageTokens);
     const LaneTables tables = laneTables(entry.stateLane);
@@ -2164,7 +2170,7 @@ struct Runtime::Impl {
   // history; the next decode prepares its own. With `ownTapes`, each lane
   // its own GDN tape slots (encodeTargetDecodeForward): lanes of one request.
   void prepareLongestVerify(std::span<Request *const> entries, bool ownTapes = false) {
-    const uint32_t history = geometry.target.contextTokens() - kDecodeRows;
+    const uint32_t history = geometry.target.qsaContextTokens() - kDecodeRows;
     const std::vector<uint32_t> tokens(history);
     const std::vector<uint32_t> pages((history + kDecodeRows + kv::kPageTokens - 1) / kv::kPageTokens);
     std::vector<ModelBatchItem> items(entries.size());
@@ -3423,7 +3429,11 @@ struct Runtime::Impl {
     };
     if (costLine && planned && commits) {
       const double sample = sampled();
-      costLine->observe(step.lanes, constrained, laid, retained, sample);
+      const bool coldAfterPrefill = postPrefillColdCycles > 0;
+      if (coldAfterPrefill)
+        --postPrefillColdCycles;
+      if (!coldAfterPrefill)
+        costLine->observe(step.lanes, constrained, laid, retained, sample);
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
       stepChoices.back().sampleMilliseconds = sample;
 #endif
@@ -3875,6 +3885,12 @@ Runtime::prefillAsync(const BatchPlan &plan,
   }
   const QwenPrefillLayers layers = impl_->passLayers(plan);
   const bool begins = !layers.first, ends = layers.end == impl_->geometry.target.layers;
+  if (impl_->costLine && ends) {
+    uint32_t prefillRows = 0;
+    for (const ModelBatchItem &item : items) prefillRows += item.tokenCount;
+    if (prefillRows >= 32)
+      impl_->postPrefillColdCycles = 2;
+  }
 
   std::array<Impl::Request *, kLaneCount> entries{};
   // Each request's draws before the chunk, which a rerun of it restores.

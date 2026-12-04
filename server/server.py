@@ -1480,6 +1480,21 @@ def main():
         if args.chat_template_file is not None:
             custom = read_template_file(args.chat_template_file)
             print_status(f"Chat template file · {args.chat_template_file}")
+        system_prompt = args.system_prompt
+        if args.system_prompt_file is not None:
+            try:
+                system_prompt = args.system_prompt_file.read_text(encoding="utf-8").strip()
+            except OSError as error:
+                raise OptionError(
+                    f"cannot read --system-prompt-file {args.system_prompt_file}: {error}"
+                ) from None
+            if not system_prompt:
+                raise OptionError(
+                    f"--system-prompt-file {args.system_prompt_file} is empty"
+                )
+            print_status(f"System prompt file · {args.system_prompt_file}")
+        elif system_prompt is not None:
+            system_prompt = system_prompt.strip() or None
 
         def warming(event):
             # As the warm-up begins and as each of its steps ends: it can take
@@ -1594,6 +1609,7 @@ def main():
             reasoning_effort=args.reasoning_effort,
             default_reasoning_effort=args.default_reasoning_effort,
             default_thinking_token_budget=args.thinking_token_budget,
+            system_prompt=system_prompt,
         )
         server.app = app
         server.server_activate()

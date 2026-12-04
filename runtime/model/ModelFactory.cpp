@@ -78,9 +78,14 @@ SparseRowStoreOptions streamedTableRows(const Qwen3_6MoeLayout &) { return {}; }
 
 SparseRowStoreOptions streamedTableRows(const FlintLayout &) { return {}; }
 
-StreamedParts StreamedParts::loaded(const LoadedModel &model, bool kv) noexcept {
+StreamedParts StreamedParts::loaded(const LoadedModel &model, bool kv, uint32_t prefillChunks,
+                                    uint32_t maxContextTokens) noexcept {
   const SparseRowStore *table = model.streamedTable();
-  return {.experts = model.expertStore() != nullptr, .tableRowBytes = table ? table->table().rowBytes : 0, .kv = kv};
+  return {.experts = model.expertStore() != nullptr,
+          .tableRowBytes = table ? table->table().rowBytes : 0,
+          .kv = kv,
+          .prefillChunks = prefillChunks,
+          .maxContextTokens = maxContextTokens};
 }
 
 namespace {
@@ -93,7 +98,8 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
   const ExpertStoreOptions experts{.memoryBytes = options.expertMemoryBytes,
                                    .floorBytes = options.expertFloorBytes,
                                    .floorShare = options.expertFloorShare,
-                                   .readers = options.readers};
+                                   .readers = options.readers,
+                                   .cycleRows = options.expertCycleRows};
   return std::visit(
       [&](const auto &layout) -> TargetWeights {
         const std::filesystem::path directory = root / "target";

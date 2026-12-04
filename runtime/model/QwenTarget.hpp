@@ -160,6 +160,15 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   // The window the target serves with its RoPE scaling, which everything
   // sized by the context follows (ModelDescriptor::capabilities).
   [[nodiscard]] uint32_t contextTokens() const noexcept { return servedContextTokens(ropeScaling); }
+  // Optional context ceiling (--max-context) for sizing QSA scratch below the
+  // native window when a start caps the served context (0 = full window).
+  uint32_t maxContextTokens = 0;
+  [[nodiscard]] uint32_t qsaContextTokens() const noexcept {
+    const uint32_t window = contextTokens();
+    if (!maxContextTokens || maxContextTokens >= window)
+      return window;
+    return std::min(window, std::max(maxContextTokens, ExecutionLimits::prefillTokenBudget));
+  }
   [[nodiscard]] constexpr uint32_t gdnKeyWidth() const noexcept {
     return gdnKeyHeads * gdnHeadDimension;
   }

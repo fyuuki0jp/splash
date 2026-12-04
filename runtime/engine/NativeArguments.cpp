@@ -206,6 +206,18 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       if (!parsePositive(value, result.lanes) || result.lanes > model::ExecutionLimits::maximumBatchWidth)
         throw UsageError("--max-concurrent-requests requires an integer in [1, " +
                          std::to_string(model::ExecutionLimits::maximumBatchWidth) + "]");
+    } else if (option == "--prefill-chunks") {
+      if (value == "auto") {
+        result.prefillChunks = 0;
+      } else if (!parsePositive(value, result.prefillChunks) || result.prefillChunks > 4) {
+        throw UsageError("--prefill-chunks requires auto or an integer in [1, 4]");
+      }
+    } else if (option == "--resident-kv-context") {
+      if (value == "auto") {
+        result.residentKvTokens = 0;
+      } else if (!parsePositive(value, result.residentKvTokens)) {
+        throw UsageError("--resident-kv-context requires auto or a positive integer");
+      }
     } else if (option == "--relaunch-context") {
       relaunchContext = value;
     } else {

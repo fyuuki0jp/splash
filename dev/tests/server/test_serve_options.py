@@ -115,6 +115,22 @@ OPTIONS = {
         },
         ("", " "),
     ),
+    "--system-prompt": (
+        [(["--system-prompt=日本語で簡潔に回答してください。"], "日本語で簡潔に回答してください。")],
+        [
+            ["--system-prompt="],
+            ["--system-prompt=   "],
+            ["--system-prompt=hi", "--system-prompt-file=/srv/system.txt"],
+        ],
+    ),
+    "--system-prompt-file": values(
+        "--system-prompt-file",
+        {
+            "/srv/system.txt": Path("/srv/system.txt"),
+            "~/system.txt": Path.home() / "system.txt",
+        },
+        ("", " "),
+    ),
     "--weights": values(
         "--weights",
         {"original": "original", "auto": "auto"},
@@ -243,6 +259,16 @@ OPTIONS = {
         ],
     ),
     "--max-context": values("--max-context", ACCEPTED_CONTEXTS, REFUSED_CONTEXTS),
+    "--resident-kv-context": values(
+        "--resident-kv-context",
+        {"auto": None, "4K": 4096, "8k": 8192, "65536": 65536},
+        ("0", "-1", "1048577", "2M", "bad"),
+    ),
+    "--prefill-chunks": values(
+        "--prefill-chunks",
+        {"auto": None, "1": 1, "2": 2, "4": 4},
+        ("0", "-1", "5", "1.5", "all"),
+    ),
     "--decode-share": values(
         "--decode-share",
         {"0": 0.0, "0.25": 0.25, "2": 2.0},
@@ -321,6 +347,8 @@ class ServeOptionsTests(unittest.TestCase):
             "SPLASH_DEFAULT_REASONING_EFFORT",
             "SPLASH_THINKING_TOKEN_BUDGET",
             "SPLASH_THINKING_END_TEXT",
+            "SPLASH_SYSTEM_PROMPT",
+            "SPLASH_SYSTEM_PROMPT_FILE",
         ):
             os.environ.pop(name, None)
 
@@ -444,8 +472,16 @@ class ServeOptionsTests(unittest.TestCase):
         # without the other: the effort of every request and the default
         # effort, and --recalibrate-ane and --disable-ane.
         for left_out in (
-            ("--default-reasoning-effort", "--disable-ane"),
-            ("--reasoning-effort", "--recalibrate-ane"),
+            (
+                "--default-reasoning-effort",
+                "--disable-ane",
+                "--system-prompt-file",
+            ),
+            (
+                "--reasoning-effort",
+                "--recalibrate-ane",
+                "--system-prompt",
+            ),
         ):
             with self.subTest(left_out=left_out):
                 self.forward_all_but(left_out)

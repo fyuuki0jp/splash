@@ -220,6 +220,27 @@ def parse_sparse_kv_memory(value):
     return _memory_size(value, "1200M", ())
 
 
+def parse_prefill_chunks(value):
+    """'auto' (None), or an integer chunk count in 1..4 for streamed/spilled
+    prefill groups."""
+    normalized = value.strip().lower()
+    if normalized == "auto":
+        return None
+    try:
+        chunks = int(normalized)
+    except ValueError:
+        chunks = 0
+    if not 1 <= chunks <= 4:
+        raise argparse.ArgumentTypeError("must be 'auto' or an integer from 1 to 4")
+    return chunks
+
+
+def parse_resident_kv_context(value):
+    """'auto' (None), or a token count (e.g. 16K) kept resident in RAM ahead of
+    streamed experts."""
+    return parse_max_context(value)
+
+
 def parse_cache_dir(value):
     if not value.strip():
         raise argparse.ArgumentTypeError("must name a directory")
@@ -229,6 +250,18 @@ def parse_cache_dir(value):
 def parse_chat_template_file(value):
     if not value.strip():
         raise argparse.ArgumentTypeError("must name a Jinja chat template file")
+    return Path(value).expanduser().absolute()
+
+
+def parse_system_prompt(value):
+    if not value.strip():
+        raise argparse.ArgumentTypeError("must be non-empty text")
+    return value
+
+
+def parse_system_prompt_file(value):
+    if not value.strip():
+        raise argparse.ArgumentTypeError("must name a system prompt file")
     return Path(value).expanduser().absolute()
 
 
@@ -653,6 +686,32 @@ SERVE_OPTIONS = (
         needs="sparse_kv",
     ),
     ServeOption(
+        "--prefill-chunks",
+        "memory",
+        dict(
+            type=parse_prefill_chunks,
+            default=None,
+            metavar="CHUNKS",
+            help="chunks per prefill group when routed experts stream or KV "
+            "spills, 1 to 4 (default: auto, 4); fewer chunks shrink prefill "
+            "scratch and leave more RAM for streamed experts on 16–24 GB Macs",
+        ),
+        engine=EngineArgument("--prefill-chunks"),
+    ),
+    ServeOption(
+        "--resident-kv-context",
+        "memory",
+        dict(
+            type=parse_resident_kv_context,
+            default=None,
+            metavar="TOKENS",
+            help="resident KV token allowance reserved ahead of streamed "
+            "experts, e.g. 16K (default: auto, 64K); lower values give more "
+            "RAM to streamed experts while spilling longer contexts to SSD",
+        ),
+        engine=EngineArgument("--resident-kv-context"),
+    ),
+    ServeOption(
         "--weights",
         "memory",
         dict(
@@ -890,6 +949,32 @@ SERVE_OPTIONS = (
         ),
     ),
     ServeOption(
+        "--system-prompt",
+        "api",
+        dict(
+            type=parse_system_prompt,
+            default=None,
+            metavar="TEXT",
+            help="leading system prompt prepended to every chat request (merged "
+            "with any client leading system prompt and prefix-cached; default: "
+            "SPLASH_SYSTEM_PROMPT, else none)",
+        ),
+        environment="SPLASH_SYSTEM_PROMPT",
+    ),
+    ServeOption(
+        "--system-prompt-file",
+        "api",
+        dict(
+            type=parse_system_prompt_file,
+            default=None,
+            metavar="FILE",
+            help="UTF-8 file whose text is prepended as a leading system prompt "
+            "to every chat request; read once at startup (default: "
+            "SPLASH_SYSTEM_PROMPT_FILE, else none)",
+        ),
+        environment="SPLASH_SYSTEM_PROMPT_FILE",
+    ),
+    ServeOption(
         "--max-request-size",
         "requests",
         dict(
@@ -1105,6 +1190,10 @@ def check_serve_arguments(parser, args):
             "--default-reasoning-effort (SPLASH_DEFAULT_REASONING_EFFORT) sets "
             "the effort of requests that set none, and --reasoning-effort "
             "(SPLASH_REASONING_EFFORT) leaves none: it sets every request's"
+        )
+    if args.system_prompt is not None and args.system_prompt_file is not None:
+        parser.error(
+            "--system-prompt and --system-prompt-file cannot both be set"
         )
 
 

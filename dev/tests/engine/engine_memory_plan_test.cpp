@@ -1486,6 +1486,26 @@ void testDeviceValidationMessageNamesWhatTheMacHas() {
           "an older macOS was not named against the macOS required");
 }
 
+// Reducing residentAllowanceTokens (--resident-kv-context) on a spill-capable
+// target keeps shorter prompts resident while shifting the reclaimed memory
+// directly into the streamed expert store under a tight (e.g. 10 GiB) budget.
+void testTightResidentAllowanceGrowsExpertStore() {
+  StreamedMemoryInputs base = kFlashNext.inputs(kM6);
+  base.hardBudgetBytes = 10 * kGiB;
+  base.requestedContextTokens = 204'800;
+  base.lanes = 1;
+  base.groupPages = 64; // --prefill-chunks 1
+  base.experts.minimumBytes = 1'024 * kMiB;
+  const StreamedMemoryPlan defaultPlan = requirePlan(base);
+  StreamedMemoryInputs tight = base;
+  tight.residentAllowanceTokens = 8'192;
+  const StreamedMemoryPlan tightPlan = requirePlan(tight);
+  require(defaultPlan.spill.enabled && tightPlan.spill.enabled,
+          "tight resident allowance disabled KV spilling");
+  require(tightPlan.expertBytes > defaultPlan.expertBytes + 400 * kMiB,
+          "reducing resident KV allowance from 64K to 8K did not shift >400 MiB into expert store");
+}
+
 int main() {
   try {
     testUnifiedElasticBudget();
@@ -1531,6 +1551,7 @@ int main() {
     testDeviceValidationNamesTheMacosFloor();
     testDeviceValidationNamesTheThreadgroupWidth();
     testDeviceValidationMessageNamesWhatTheMacHas();
+    testTightResidentAllowanceGrowsExpertStore();
     std::cout << "elastic memory plan tests passed\n";
     return EXIT_SUCCESS;
   } catch (const std::exception &error) {

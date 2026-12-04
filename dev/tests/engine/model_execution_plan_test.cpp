@@ -933,9 +933,35 @@ void checkPrefillAttentionHistory() {
   require(splitsAfter(65'536) > splitsAfter(0), "a chunk's attention plan does not follow its history");
 }
 
+void checkQwen4ContextAndPrefillChunkTuning() {
+  const auto loaded = loadedModel<model::Qwen4ExpWeights>(model::kQwen4_35BLayout, test::qwen4_35bDraft());
+  DeviceCapabilities device;
+  device.appleGpuFamily = 9;
+  device.gpuCoreCount = 14;
+  device.memoryBytesPerSecond = kBytesPerSecondPerCore * device.gpuCoreCount;
+  const ops::ExecutionPlans plans(device, ops::Int8Activations::Off);
+  const model::StreamedParts defaults{.experts = true, .tableRowBytes = 72, .kv = true};
+  const model::StreamedParts tuned{
+      .experts = true, .tableRowBytes = 72, .kv = true, .prefillChunks = 1, .maxContextTokens = 204'800};
+  const model::ModelMemoryPlan base4L =
+      model::plannedRuntimeMemory(loaded, plans, kv::Format::Int8, ops::GdnStateFormat::Float32, defaults, 4);
+  const model::ModelMemoryPlan tuned1L =
+      model::plannedRuntimeMemory(loaded, plans, kv::Format::Int8, ops::GdnStateFormat::BFloat16, tuned, 1);
+  const uint64_t baseTotal = base4L.sharedPrefillPlannedAllocatedBytes + base4L.sharedDecodePlannedAllocatedBytes;
+  const uint64_t tunedTotal = tuned1L.sharedPrefillPlannedAllocatedBytes + tuned1L.sharedDecodePlannedAllocatedBytes;
+  require(baseTotal > tunedTotal + 700ULL * 1024 * 1024,
+          "Qwen4-35B-A3B 200K + prefill-chunks=1 + 1-lane tuning did not save >700 MiB of runtime arenas");
+  std::cout << "Qwen4-35B-A3B runtime arenas (4L/1M/4-chunk vs 1L/200K/1-chunk): "
+            << (baseTotal >> 20) << " MiB -> " << (tunedTotal >> 20) << " MiB (saved "
+            << ((baseTotal - tunedTotal) >> 20) << " MiB; lane state "
+            << (base4L.laneStatePlannedAllocatedBytes >> 20) << " MiB -> "
+            << (tuned1L.laneStatePlannedAllocatedBytes >> 20) << " MiB)\n";
+}
+
 int main() {
   try {
     checkPrefillAttentionHistory();
+    checkQwen4ContextAndPrefillChunkTuning();
     checkUnsizedProjection();
     checkCaptureLayers();
     checkGdnWidths();

@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Tuned Splash launcher for Apple M3 Pro (18 GB unified memory, <=10 GB budget)
+# serving mlx-community/Qwen4-35B-A3B-4bit for 200K-context coding workloads.
+#
+# Key memory & throughput optimizations applied:
+#   - --max-memory 10G              : Caps Splash Metal + PLE memory at 10 GiB (leaves ~8 GiB for macOS/IDE)
+#   - --language-only               : Drops ~850 MiB vision tower
+#   - --weights auto                : Quantizes any 16-bit projections to Q8_0 (half RAM & bandwidth)
+#   - --max-context 200K            : Caps QSA scratch to 200K (~270-310 MiB saved)
+#   - --max-concurrent-requests 1   : Scales ExpertStore staging to 1 lane (~344 MiB saved)
+#   - --prefill-chunks 1            : Shrinks prefill group + spill floor (~580 MiB saved)
+#   - --resident-kv-context 4K      : Avoids 2-extent rounding (+86 MiB freed for experts; still keeps ~72K resident via spill pool)
+#   - --state-format bf16           : Halves GDN recurrent state bandwidth & memory
+#   - --ple-memory 32M              : Compact PLE n-gram cache (~305K rows, +64 MiB freed for experts)
+#   - --persistent-cache            : Preserves 200K session & system-prompt KV across restarts
+#   - --idle-release off            : Keeps warm ARC expert cache resident while coding
+#
+# Environment overrides:
+#   MODEL=mlx-community/Qwen4-35B-A3B-4bit   Model ID (or local alias with MODEL_DIR)
+#   MODEL_DIR=/path/to/merged-lora-mlx       Optional local merged-LoRA MLX directory
+#   DRAFT_MODEL=/path/to/custom-dflash2      Optional custom/fine-tuned DFlash2 draft
+#   MAX_MEMORY=10G                           Metal+PLE budget (use 9.5G for strict <=10.0 GB decimal RSS)
+#   MAX_CONTEXT=200K                         Context window (default: 200K)
+#   PREFILL_CHUNKS=1                         1 (max decode speed) or 2 (faster cold long prefill)
+#   RESIDENT_KV=4K                           Resident KV allowance ahead of experts (default: 4K -> ~72K resident via spill pool)
+#   PLE_MEMORY=32M                           PLE row cache size (default: 32M = ~305K rows)
+#   PORT=8000                                HTTP port
+#   SYSTEM_PROMPT_FILE=...                   Override Japanese system prompt file
+#   NO_JA_PROMPT=1                           Disable default Japanese system prompt
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+MODEL="${MODEL:-mlx-community/Qwen4-35B-A3B-4bit}"
+MAX_MEMORY="${MAX_MEMORY:-10G}"
+MAX_CONTEXT="${MAX_CONTEXT:-200K}"
+PREFILL_CHUNKS="${PREFILL_CHUNKS:-1}"
+RESIDENT_KV="${RESIDENT_KV:-4K}"
+PLE_MEMORY="${PLE_MEMORY:-32M}"
+PORT="${PORT:-8000}"
+SYSTEM_PROMPT_FILE="${SYSTEM_PROMPT_FILE:-${REPO_ROOT}/presets/qwen4-ja-coding-system.txt}"
+
+ARGS=(
+  serve
+  --model "${MODEL}"
+  --port "${PORT}"
+  --language-only
+  --weights auto
+  --max-memory "${MAX_MEMORY}"
+  --max-context "${MAX_CONTEXT}"
+  --max-concurrent-requests 1
+  --prefill-chunks "${PREFILL_CHUNKS}"
+  --resident-kv-context "${RESIDENT_KV}"
+  --ple-memory "${PLE_MEMORY}"
+  --kv-format int8
+  --state-format bf16
+  --cached-states int8
+  --persistent-cache
+  --idle-release off
+  --verify-rows auto
+)
+
+if [[ -n "${MODEL_DIR:-}" ]]; then
+  ARGS+=(--model-dir "${MODEL_DIR}")
+fi
+
+if [[ -n "${DRAFT_MODEL:-}" ]]; then
+  ARGS+=(--draft-model "${DRAFT_MODEL}")
+fi
+
+if [[ "${NO_JA_PROMPT:-0}" != "1" && -f "${SYSTEM_PROMPT_FILE}" ]]; then
+  ARGS+=(--system-prompt-file "${SYSTEM_PROMPT_FILE}")
+fi
+
+exec "${REPO_ROOT}/splash" "${ARGS[@]}" "$@"

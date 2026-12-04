@@ -664,7 +664,7 @@ RuntimeResources::RuntimeResources(
     AneFfnStart aneFfn, kv::Format kvFormat, std::string buildId, std::function<bool()> cancelled,
     std::unique_ptr<model::KvBlockCache> blockCache,
     std::unique_ptr<model::KvHistoryStream> historyStream, bool spillAlways,
-    model::VerifyRows verifyRows)
+    model::VerifyRows verifyRows, uint32_t prefillChunks, uint32_t maxContextTokens)
     : persistentCache_(std::move(persistentCache)),
       backend_(std::move(backend)), readers_(std::move(readers)), model_(std::move(model)),
       operators_(std::move(operators)),
@@ -684,7 +684,8 @@ RuntimeResources::RuntimeResources(
                                                   if (aneFfn_) aneFfn_->restore();
                                                 }}),
       aneFfnOutcome_(aneFfn.outcome), kvFormat_(kvFormat), buildId_(std::move(buildId)),
-      cancelled_(std::move(cancelled)), spillAlways_(spillAlways), verifyRows_(verifyRows) {
+      cancelled_(std::move(cancelled)), spillAlways_(spillAlways), verifyRows_(verifyRows),
+      prefillChunks_(prefillChunks), maxContextTokens_(maxContextTokens) {
   if (aneFfn.outcome.kind == AneFfnOutcome::Kind::Pending) aneFfnPending_ = std::move(aneFfn);
 }
 
@@ -850,9 +851,14 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // the ledger grows into: the engine's plan holds them all the same
   // (ModelMemoryFootprint::hostHeldBackBytes).
   uint64_t hostHeldBackBytes = 0;
-  // The pages of a prefill group's rows (model::kPrefillGroupChunks chunks).
-  constexpr uint32_t groupPages =
-      model::kPrefillGroupChunks * model::ExecutionLimits::prefillTokenBudget / kv::kPageTokens;
+  // The pages of a prefill group's rows (--prefill-chunks, default
+  // model::kPrefillGroupChunks chunks), and the context ceiling for QSA scratch.
+  const uint32_t prefillChunks = config.prefillChunks
+                                     ? std::min(config.prefillChunks, model::kPrefillGroupChunks)
+                                     : model::kPrefillGroupChunks;
+  const uint32_t scratchContext = config.relaunchContext ? config.relaunchContext : requestedContextTokens;
+  const uint32_t groupPages =
+      prefillChunks * model::ExecutionLimits::prefillTokenBudget / kv::kPageTokens;
   // The plan with the parts set as `experts` and `table`, `stagingBytes` set
   // aside for the disk tier's state staging and `aneFfnBytes` for the
   // prefill FFN's Neural Engine split.
@@ -880,7 +886,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
          .activeLimitBytes = activeLimitBytes,
          .cachedStateBytes = stateBytes,
          .groupPages = groupPages,
-         .lanes = lanes});
+         .lanes = lanes,
+         .residentAllowanceTokens = config.residentKvTokens});
   };
   // The plan of the parts as configured, which sizes their stores.
   const auto sizingPlan = [&](uint64_t stagingBytes) {
@@ -926,7 +933,10 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       for (const bool table : {false, true}) {
         const uint64_t tableRowBytes = table ? streamable.tableRowBytes : 0;
         for (const bool experts : {false, true}) {
-          model::StreamedParts parts{.experts = experts && streamable.expertBytes, .tableRowBytes = tableRowBytes};
+          model::StreamedParts parts{.experts = experts && streamable.expertBytes,
+                                     .tableRowBytes = tableRowBytes,
+                                     .prefillChunks = config.prefillChunks,
+                                     .maxContextTokens = scratchContext};
           arenaBytes[experts][table] = arenas(parts);
           parts.kv = true;
           if (kvMaySpill) spillArenaBytes[experts][table] = arenas(parts);
@@ -938,6 +948,11 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
           std::string("model allocated-size plan is invalid: ") + error.what());
     }
   };
+  // Scale expert staging rows to active lanes (lanes * draftQueryRows, capped at
+  // default cycleRows = 32): 4+ lanes stay identical (32), while 1 lane shrinks
+  // Qwen4-35B-A3B staging from 256 to 68 places (~344 MiB reclaimed for slots).
+  const uint32_t expertCycleRows =
+      std::min(model::ExpertStore::cycleRows(), lanes * model::ExecutionLimits::draftQueryRows);
   // The stores the plan gives the parts: the routed experts' store at its
   // cap, which starts at its floor.
   const auto storesOf = [&](const StreamedMemoryPlan &plan) {
@@ -945,6 +960,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                    .expertMemoryBytes = plan.expertBytes,
                                    .expertFloorBytes = plan.expertFloorBytes,
                                    .expertFloorShare = plan.expertFloorShare,
+                                   .expertCycleRows = expertCycleRows,
                                    .readers = readers,
                                    .weights = config.weights};
   };
@@ -957,7 +973,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     streamable = model::streamableWeights(config.modelRoot, config.model,
                                           {.streamExperts = true,
                                            .streamTable = config.pleMemory.mode != StreamedSetting::Mode::Off,
-                                           .weights = config.weights});
+                                           .weights = config.weights},
+                                          expertCycleRows);
     if (!streamable.tableRefusal.empty()) {
       if (config.pleMemory.mode == StreamedSetting::Mode::Size)
         throw RuntimeResourcesError(RuntimeResourceStage::Configuration,
@@ -1005,11 +1022,13 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // memory and where it spills.
   model::ModelMemoryPlan modelMemoryPlan, spillModelMemoryPlan;
   const auto planRuntime = [&] {
-    modelMemoryPlan = model::plannedRuntimeMemory(loaded, operators, config.kvFormat, config.stateFormat,
-                                                  model::StreamedParts::loaded(loaded), lanes);
+    modelMemoryPlan = model::plannedRuntimeMemory(
+        loaded, operators, config.kvFormat, config.stateFormat,
+        model::StreamedParts::loaded(loaded, false, config.prefillChunks, scratchContext), lanes);
     if (kvMaySpill)
-      spillModelMemoryPlan = model::plannedRuntimeMemory(loaded, operators, config.kvFormat, config.stateFormat,
-                                                         model::StreamedParts::loaded(loaded, true), lanes);
+      spillModelMemoryPlan = model::plannedRuntimeMemory(
+          loaded, operators, config.kvFormat, config.stateFormat,
+          model::StreamedParts::loaded(loaded, true, config.prefillChunks, scratchContext), lanes);
   };
   // Loads the model as loadOptions says, `again` where a store the plan sized
   // is laid out again (below), and plans its runtime memory as it loaded.
@@ -1417,7 +1436,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         std::move(memoryGovernor), startClaim, std::move(startScope), std::move(kvPages), std::move(stateStorage),
         std::move(kvTier), std::move(disk.space), std::move(kvPool), std::move(cache),
         std::move(aneFfn), config.kvFormat, config.buildId, config.cancelled, std::move(blockCache),
-        std::move(historyStream), config.kvSpillAlways, config.verifyRows));
+        std::move(historyStream), config.kvSpillAlways, config.verifyRows, config.prefillChunks, scratchContext));
     result->adoptPersistentCache();
     return result;
   } catch (const RuntimeResourcesError &) {
@@ -1579,7 +1598,7 @@ model::RuntimeContext RuntimeResources::modelContext() {
           historyStream_.get(), verifyRows_, [key](uint32_t lanes) { return ane::recall(key + std::to_string(lanes)); },
           [key](uint32_t lanes, std::string_view line) { ane::remember(key + std::to_string(lanes), line); },
           [key](uint32_t lanes) { ane::forget(key + std::to_string(lanes)); },
-          memoryPlan_.breakdown().maximumBatchWidth};
+          memoryPlan_.breakdown().maximumBatchWidth, prefillChunks_, maxContextTokens_};
 }
 
 EngineSpillConfig RuntimeResources::spillConfig() const noexcept {

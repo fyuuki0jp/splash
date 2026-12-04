@@ -204,6 +204,7 @@ class Frontend:
         default_reasoning_effort=None,
         default_thinking_token_budget=None,
         sampling_defaults=None,
+        system_prompt=None,
     ):
         # What the engine serves, from its Ready (backend.runtime.capabilities):
         # the context follows the latest engine (max_context); its lanes are
@@ -246,6 +247,7 @@ class Frontend:
         # the request says of reasoning (--reasoning-effort); None where each
         # request's own, or the default below, decides.
         self.reasoning_effort = reasoning_effort
+        self.system_prompt = system_prompt or None
         if (
             default_reasoning_effort is not None
             and default_reasoning_effort not in REASONING_EFFORTS
@@ -710,8 +712,14 @@ class Frontend:
             reasoning_effort, enable_thinking = self.reasoning_effort, None
             template_kwargs.pop("reasoning_effort", None)
         template_effort = template_kwargs.get("reasoning_effort")
+        raw_messages = body.get("messages")
+        if self.system_prompt and isinstance(raw_messages, list) and raw_messages:
+            raw_messages = [
+                {"role": "system", "content": self.system_prompt},
+                *raw_messages,
+            ]
         messages, system_tools, later = _declarations(
-            normalize_messages(body.get("messages"), vision=self.vision)
+            normalize_messages(raw_messages, vision=self.vision)
         )
         # Every declaration's tools share one name space, tool_choice and
         # grammar with the top-level ones.

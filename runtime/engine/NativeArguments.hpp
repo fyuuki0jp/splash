@@ -94,6 +94,12 @@ struct NativeArguments final {
   // --max-concurrent-requests REQUESTS: the lanes the runtime runs, 1 to
   // ExecutionLimits::maximumBatchWidth (RuntimeResourcesConfig::lanes).
   uint32_t lanes = model::ExecutionLimits::defaultLanes;
+  // --prefill-chunks CHUNKS: prefill group chunks when weights stream or KV
+  // spills (0 = default 4, or 1..4).
+  uint32_t prefillChunks = 0;
+  // --resident-kv-context TOKENS: resident KV allowance ahead of streamed
+  // experts (0 = default 64K).
+  uint32_t residentKvTokens = 0;
   // --activations auto|bf16: whether activations may round to int8 where
   // an int8-activation path takes them; none where it is not given
   // (RuntimeResourcesConfig::int8Activations).

@@ -174,6 +174,14 @@ struct RuntimeResourcesConfig {
   model::VerifyRows verifyRows = model::VerifyRows::Auto;
   // --max-concurrent-requests: the lanes the runtime runs and plans for.
   uint32_t lanes = model::ExecutionLimits::defaultLanes;
+  // --prefill-chunks: chunks in a streamed/spilled prefill group (0 = default 4,
+  // or 1..kPrefillGroupChunks). Fewer chunks shrink prefill scratch and spill
+  // group floors, leaving more memory for streamed experts on tight-RAM Macs.
+  uint32_t prefillChunks = 0;
+  // --resident-kv-context: resident KV allowance in tokens ahead of streamed
+  // experts (0 = default 64K). Lower values leave more memory for streamed
+  // experts when KV spills to SSD.
+  uint32_t residentKvTokens = 0;
   // --activations: whether the plans may round activations to int8 where
   // an int8-activation path takes them (ops::Int8Activations), for the
   // engine's life; none, not given, is ModelDescriptor::activations.
@@ -395,7 +403,8 @@ private:
                    AneFfnStart aneFfn, kv::Format kvFormat, std::string buildId, std::function<bool()> cancelled,
                    std::unique_ptr<model::KvBlockCache> blockCache,
                    std::unique_ptr<model::KvHistoryStream> historyStream, bool spillAlways,
-                   model::VerifyRows verifyRows);
+                   model::VerifyRows verifyRows, uint32_t prefillChunks = 0,
+                   uint32_t maxContextTokens = 0);
   // Takes back the restore points the last process left in a persistent
   // tier (Cache::adopt) and opens its files for this one.
   void adoptPersistentCache();
@@ -439,6 +448,9 @@ private:
   bool spillAlways_ = false;
   // --verify-rows, which modelContext() passes on.
   model::VerifyRows verifyRows_ = model::VerifyRows::Auto;
+  // --prefill-chunks and served context bound, which modelContext() passes on.
+  uint32_t prefillChunks_ = 0;
+  uint32_t maxContextTokens_ = 0;
   // Ends a probation once it has lasted, unless the process stops first.
   std::thread probation_;
   std::mutex probationMutex_;

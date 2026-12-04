@@ -116,6 +116,7 @@ struct RuntimeGeometry final {
       throw std::invalid_argument("invalid model runtime lanes");
     RuntimeGeometry result;
     target.lanes = lanes;
+    target.maxContextTokens = parts.maxContextTokens;
     result.draft = draft;
     result.target = std::move(target);
     result.target.kvLayout = descriptor.targetKvLayout;
@@ -130,7 +131,7 @@ struct RuntimeGeometry final {
     // the plan from the files and the model as it loaded decide it alike.
     if (parts.experts) result.target.moeInt8Experts = false;
     if (parts.experts || parts.kv) {
-      result.prefillChunks = kPrefillGroupChunks;
+      result.prefillChunks = parts.prefillChunks ? std::min(parts.prefillChunks, kPrefillGroupChunks) : kPrefillGroupChunks;
     } else if (result.target.ffnKind != QwenFfnKind::SparseMoe) {
       result.prefillChunks = 2;
       result.prefillChunkRows = kPrefillRows / 2;

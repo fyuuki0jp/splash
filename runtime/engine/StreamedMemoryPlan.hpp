@@ -67,6 +67,9 @@ struct StreamedMemoryInputs final {
   // The runtime's lanes, whose floors the hot block cache holds at most and
   // whose states the SSD cache's room holds beside active KV.
   uint32_t lanes = model::ExecutionLimits::defaultLanes;
+  // Optional resident KV allowance in tokens ahead of streamed experts
+  // (--resident-kv-context; 0 = default 64K tokens).
+  uint32_t residentAllowanceTokens = 0;
 };
 
 // The stores the plan streams the parts through, zero for a part that loads
