@@ -19,7 +19,8 @@ set -euo pipefail
 #
 # Environment overrides:
 #   MODEL=mlx-community/Qwen4-35B-A3B-4bit   Model ID (or local alias with MODEL_DIR)
-#   MODEL_DIR=/path/to/merged-lora-mlx       Optional local merged-LoRA MLX directory
+#   MODEL_DIR=/path/to/local-mlx             Optional local MLX dir (e.g. zh-ban patched or merged-LoRA)
+#   USE_ZH_BAN=auto                          Auto-use ~/.cache/splash-patched/Qwen4-35B-A3B-4bit-zh-ban if present (0 to disable)
 #   DRAFT_MODEL=/path/to/custom-dflash2      Optional custom/fine-tuned DFlash2 draft
 #   MAX_MEMORY=10G                           Metal+PLE budget (use 9.5G for strict <=10.0 GB decimal RSS)
 #   MAX_CONTEXT=200K                         Context window (default: 200K)
@@ -41,6 +42,13 @@ RESIDENT_KV="${RESIDENT_KV:-4K}"
 PLE_MEMORY="${PLE_MEMORY:-32M}"
 PORT="${PORT:-8000}"
 SYSTEM_PROMPT_FILE="${SYSTEM_PROMPT_FILE:-${REPO_ROOT}/presets/qwen4-ja-coding-system.txt}"
+USE_ZH_BAN="${USE_ZH_BAN:-auto}"
+DEFAULT_ZH_BAN_DIR="${HOME}/.cache/splash-patched/Qwen4-35B-A3B-4bit-zh-ban"
+
+if [[ -z "${MODEL_DIR:-}" && "${USE_ZH_BAN}" != "0" && -f "${DEFAULT_ZH_BAN_DIR}/config.json" ]]; then
+  MODEL_DIR="${DEFAULT_ZH_BAN_DIR}"
+  echo "Using zh-ban patched model: ${MODEL_DIR} (set USE_ZH_BAN=0 for unpatched HF cache)" >&2
+fi
 
 ARGS=(
   serve
