@@ -16,15 +16,22 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <fcntl.h>
+#include <filesystem>
 #include <iomanip>
 #include <limits>
 #include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <sys/stat.h>
+#include <sys/uio.h>
 #include <thread>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -51,6 +58,115 @@ constexpr uint32_t kCycleRows = 32;
 // many experts as a block has: routed evenly, that many routes leave about
 // e^-3, 5%, of the experts unrouted, so it routes nearly every expert.
 constexpr uint64_t kLongChunkRoutes = 3;
+// Staging places reserved for background read-ahead when a prepacked expert
+// file (SPACK001) is active: demand loads go directly into expert slots via
+// preadv without staging, while 24 places (~40.5 MiB on Qwen4) overlap full
+// GPU layer compute during both decode and prefill and save ~84 MiB vs raw
+// staging.
+constexpr uint32_t kPrepackedAheadPlaces = 24;
+constexpr char kExpertPackMagic[8] = {'S', 'P', 'A', 'C', 'K', '0', '0', '1'};
+constexpr uint32_t kExpertPackVersion = 1;
+constexpr uint64_t kFnv1aOffset = 14695981039346656037ULL;
+constexpr uint64_t kFnv1aPrime = 1099511628211ULL;
+
+struct ExpertPackHeader final {
+  char magic[8]{};
+  uint32_t version = 0;
+  uint32_t blocks = 0;
+  uint32_t expertsPerBlock = 0;
+  uint32_t reserved = 0;
+  uint64_t dataOffset = 0;
+  uint64_t recordStride = 0;
+  uint64_t fileBytes = 0;
+  uint32_t formats[3]{};
+  uint32_t reservedFmt = 0;
+  uint64_t rows[3]{};
+  uint64_t columns[3]{};
+  uint64_t planes[3][3]{};
+  uint64_t planeOffsets[3][3]{};
+  uint64_t sampleFnv64 = 0;
+};
+static_assert(sizeof(ExpertPackHeader) == 264);
+
+struct ExpertPackRun final {
+  uint32_t z = 0;
+  uint32_t p = 0;
+  uint64_t offset = 0;
+  uint64_t bytes = 0;
+};
+
+struct ExpertPack final {
+  int fd = -1;
+  std::filesystem::path path;
+  uint64_t dataOffset = 0;
+  uint64_t recordStride = 0;
+  uint64_t fileBytes = 0;
+  uint32_t blocks = 0;
+  uint32_t expertsPerBlock = 0;
+  std::vector<ExpertPackRun> runs;
+  bool contiguousForPreadv = false;
+
+  ExpertPack() = default;
+  ExpertPack(const ExpertPack &) = delete;
+  ExpertPack &operator=(const ExpertPack &) = delete;
+  ~ExpertPack() {
+    if (fd >= 0) ::close(fd);
+  }
+
+  [[nodiscard]] uint64_t recordOffset(uint32_t block, uint32_t expert) const noexcept {
+    return dataOffset + (uint64_t{block} * expertsPerBlock + expert) * recordStride;
+  }
+};
+
+void preadAll(int fd, uint8_t *dst, uint64_t bytes, uint64_t offset) {
+  uint64_t done = 0;
+  while (done < bytes) {
+    const ssize_t got = ::pread(fd, dst + done, static_cast<size_t>(bytes - done), static_cast<off_t>(offset + done));
+    if (got < 0) {
+      if (errno == EINTR) continue;
+      throw std::runtime_error("pread failed on expert pack: " + std::string(std::strerror(errno)));
+    }
+    if (got == 0) throw std::runtime_error("unexpected end of expert pack file");
+    done += static_cast<uint64_t>(got);
+  }
+}
+
+void preadvAll(int fd, std::span<iovec> iovs, uint64_t offset) {
+  size_t idx = 0;
+  uint64_t pos = offset;
+  while (idx < iovs.size()) {
+    const ssize_t got = ::preadv(fd, iovs.data() + idx, static_cast<int>(iovs.size() - idx), static_cast<off_t>(pos));
+    if (got < 0) {
+      if (errno == EINTR) continue;
+      throw std::runtime_error("preadv failed on expert pack: " + std::string(std::strerror(errno)));
+    }
+    if (got == 0) throw std::runtime_error("unexpected end of expert pack file");
+    size_t rem = static_cast<size_t>(got);
+    pos += rem;
+    while (idx < iovs.size() && rem > 0) {
+      if (rem >= iovs[idx].iov_len) {
+        rem -= iovs[idx].iov_len;
+        ++idx;
+      } else {
+        iovs[idx].iov_base = static_cast<uint8_t *>(iovs[idx].iov_base) + rem;
+        iovs[idx].iov_len -= rem;
+        rem = 0;
+      }
+    }
+  }
+}
+
+uint64_t fnv1aUpdate(uint64_t hash, std::span<const uint8_t> bytes) noexcept {
+  for (const uint8_t b : bytes) {
+    hash ^= b;
+    hash *= kFnv1aPrime;
+  }
+  return hash;
+}
+
+uint32_t prepackedPlaces(ops::MoeShape shape) noexcept {
+  return std::min<uint32_t>(shape.experts, kPrepackedAheadPlaces);
+}
 
 // What a load serves, which ExpertStoreStats::uses and Impl::stepTimes hold a
 // use for, at its value: a prompt's chunks, or a decode step, whose steps
@@ -190,11 +306,13 @@ Places stagingOf(const Geometry &g, ops::MoeShape shape, uint32_t cycleRows = 0)
   return {g.placeBytes, static_cast<uint32_t>(places)};
 }
 
-uint64_t fixedBytesOf(const Geometry &g, uint32_t blocks, ops::MoeShape shape, uint32_t cycleRows = 0) {
+uint64_t fixedBytesOf(const Geometry &g, uint32_t blocks, ops::MoeShape shape, uint32_t cycleRows = 0,
+                      uint64_t prepackedStagingBytes = 0) {
   const uint32_t rows = resolveCycleRows(cycleRows);
   const uint64_t prediction =
       uint64_t{rows} * (shape.routerWidth() + 2ULL * shape.routesPerToken()) * sizeof(float);
-  return stagingOf(g, shape, rows).bytes() + 2 * uint64_t{blocks} * shape.experts * sizeof(uint32_t) +
+  const uint64_t stagingBytes = prepackedStagingBytes ? prepackedStagingBytes : stagingOf(g, shape, rows).bytes();
+  return stagingBytes + 2 * uint64_t{blocks} * shape.experts * sizeof(uint32_t) +
          uint64_t{shape.experts} * (sizeof(uint32_t) + 3 * g.sourcePlanes * sizeof(uint64_t)) + 4 * sizeof(uint32_t) +
          prediction;
 }
@@ -202,11 +320,124 @@ uint64_t fixedBytesOf(const Geometry &g, uint32_t blocks, ops::MoeShape shape, u
 // The smallest store (ExpertStore::minimumBytes): its fixed bytes and the
 // chunks of each layout of a block's experts, which for a layout of one block
 // are all of its experts.
-uint64_t minimumBytesOf(const Geometry &g, uint32_t blocks, ops::MoeShape shape, uint32_t cycleRows = 0) {
-  uint64_t bytes = fixedBytesOf(g, blocks, shape, cycleRows);
+uint64_t minimumBytesOf(const Geometry &g, uint32_t blocks, ops::MoeShape shape, uint32_t cycleRows = 0,
+                        uint64_t prepackedStagingBytes = 0) {
+  uint64_t bytes = fixedBytesOf(g, blocks, shape, cycleRows, prepackedStagingBytes);
   for (const ExpertLayout &layout : g.layouts)
     bytes += arenaBytes(layout, shape.experts);
   return bytes;
+}
+
+std::optional<uint64_t> computeSampleFnv64(const StreamedBlocks &streamed, const ExpertLayout &layout) {
+  if (streamed.blocks.empty()) return std::nullopt;
+  const std::array<uint32_t, 2> sampleBlocks{0, static_cast<uint32_t>(streamed.blocks.size() - 1)};
+  std::vector<uint8_t> buf(4096);
+  uint64_t hash = kFnv1aOffset;
+  for (const uint32_t block : sampleBlocks) {
+    for (uint32_t z = 0; z < 3; ++z) {
+      const auto planes = storedPlanes(streamed.blocks[block].projections[z]);
+      if (!planes) return std::nullopt;
+      for (uint32_t p = 0; p < 3; ++p) {
+        const uint64_t expertBytes = layout[z].stagedBytes(p);
+        if (!expertBytes || !(*planes)[p].file) return std::nullopt;
+        const uint64_t take = std::min<uint64_t>(4096, expertBytes);
+        (*planes)[p].file->readFile((*planes)[p].offset, std::span<uint8_t>{buf.data(), static_cast<size_t>(take)});
+        hash = fnv1aUpdate(hash, std::span<const uint8_t>{buf.data(), static_cast<size_t>(take)});
+      }
+    }
+  }
+  return hash;
+}
+
+std::optional<std::filesystem::path> findExpertPackPath(const StreamedBlocks &streamed, bool &explicitPath) {
+  explicitPath = false;
+  if (const char *env = std::getenv("SPLASH_EXPERT_PACK")) {
+    const std::string_view value(env);
+    if (value.empty() || value == "0" || value == "off" || value == "false" || value == "none") return std::nullopt;
+    explicitPath = true;
+    return std::filesystem::path(value);
+  }
+  if (streamed.blocks.empty()) return std::nullopt;
+  const auto planes = storedPlanes(streamed.blocks[0].projections[0]);
+  if (!planes || !(*planes)[0].file) return std::nullopt;
+  const std::filesystem::path candidate = (*planes)[0].file->path().parent_path() / "experts.spack";
+  std::error_code ec;
+  if (std::filesystem::is_regular_file(candidate, ec)) return candidate;
+  return std::nullopt;
+}
+
+std::unique_ptr<ExpertPack> openExpertPack(const StreamedBlocks &streamed, const Geometry &geometry,
+                                           ops::MoeShape shape, bool logFailure) {
+  if (geometry.layouts.size() != 1 || !geometry.streams(0)) return nullptr;
+  bool explicitPath = false;
+  const std::optional<std::filesystem::path> maybePath = findExpertPackPath(streamed, explicitPath);
+  if (!maybePath) return nullptr;
+  const auto fail = [&](std::string_view reason) -> std::unique_ptr<ExpertPack> {
+    if (logFailure && explicitPath)
+      logLine("Expert pack ignored (", maybePath->string(), "): ", reason);
+    return nullptr;
+  };
+  const int fd = ::open(maybePath->c_str(), O_RDONLY);
+  if (fd < 0) return fail("unable to open file");
+  auto pack = std::make_unique<ExpertPack>();
+  pack->fd = fd;
+  pack->path = *maybePath;
+#ifdef F_NOCACHE
+  static_cast<void>(::fcntl(fd, F_NOCACHE, 1));
+#endif
+  struct stat st {};
+  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < static_cast<off_t>(kHostPageBytes))
+    return fail("invalid file size or type");
+  ExpertPackHeader hdr{};
+  try {
+    preadAll(fd, reinterpret_cast<uint8_t *>(&hdr), sizeof(hdr), 0);
+  } catch (const std::exception &) {
+    return fail("unable to read header");
+  }
+  if (std::memcmp(hdr.magic, kExpertPackMagic, sizeof(kExpertPackMagic)) != 0 || hdr.version != kExpertPackVersion)
+    return fail("unsupported magic or version");
+  if (hdr.blocks != streamed.blocks.size() || hdr.expertsPerBlock != shape.experts)
+    return fail("block or expert count mismatch");
+  if (hdr.dataOffset < sizeof(ExpertPackHeader) || (hdr.dataOffset % kHostPageBytes) != 0 || hdr.recordStride == 0 ||
+      (hdr.recordStride % kHostPageBytes) != 0)
+    return fail("unaligned dataOffset or recordStride");
+  const uint64_t expectedBytes =
+      hdr.dataOffset + uint64_t{hdr.blocks} * uint64_t{hdr.expertsPerBlock} * hdr.recordStride;
+  if (hdr.fileBytes != expectedBytes || static_cast<uint64_t>(st.st_size) != expectedBytes)
+    return fail("file size mismatch");
+  const ExpertLayout &layout = geometry.layouts[0];
+  std::vector<ExpertPackRun> runs;
+  runs.reserve(9);
+  for (uint32_t z = 0; z < 3; ++z) {
+    if (hdr.formats[z] != layout[z].format || hdr.rows[z] != layout[z].rows || hdr.columns[z] != layout[z].columns)
+      return fail("projection shape or format mismatch");
+    for (uint32_t p = 0; p < 3; ++p) {
+      if (hdr.planes[z][p] != layout[z].planes[p]) return fail("plane byte size mismatch");
+      if (hdr.planes[z][p]) {
+        if (hdr.planeOffsets[z][p] + hdr.planes[z][p] > hdr.recordStride) return fail("plane offset out of range");
+        runs.push_back({z, p, hdr.planeOffsets[z][p], hdr.planes[z][p]});
+      }
+    }
+  }
+  if (runs.empty()) return fail("empty plane layout");
+  std::ranges::sort(runs, {}, &ExpertPackRun::offset);
+  uint64_t cursor = 0;
+  bool contiguous = true;
+  for (const ExpertPackRun &r : runs) {
+    if (r.offset != cursor || (r.bytes % kHostPageBytes) != 0) contiguous = false;
+    cursor = r.offset + r.bytes;
+  }
+  if (cursor != hdr.recordStride) contiguous = false;
+  const std::optional<uint64_t> expectedFnv = computeSampleFnv64(streamed, layout);
+  if (!expectedFnv || *expectedFnv != hdr.sampleFnv64) return fail("sample weight fingerprint mismatch");
+  pack->dataOffset = hdr.dataOffset;
+  pack->recordStride = hdr.recordStride;
+  pack->fileBytes = hdr.fileBytes;
+  pack->blocks = hdr.blocks;
+  pack->expertsPerBlock = hdr.expertsPerBlock;
+  pack->runs = std::move(runs);
+  pack->contiguousForPreadv = contiguous;
+  return pack;
 }
 
 } // namespace
@@ -337,8 +568,10 @@ struct ExpertStore::Impl {
     return std::min<uint64_t>(shape.experts, uint64_t{rows} * shape.expertsPerToken);
   }
   // The places a round of a load of `rows` rows stages: every place for a
-  // cycle's load, which they hold, else half of them.
+  // cycle's load, which they hold, else half of them. With a prepacked file,
+  // demand loads stream directly into slots so every load completes in 1 round.
   [[nodiscard]] uint32_t roundPlaces(uint32_t rows) const noexcept {
+    if (pack) return shape.experts;
     return cycleLoad(rows) ? places.count : places.count / 2;
   }
   [[nodiscard]] bool streams(uint32_t block) const noexcept { return sizes[blocks[block].size].streams; }
@@ -361,10 +594,15 @@ struct ExpertStore::Impl {
       for (uint32_t p = 0; p < geometry.sourcePlanes; ++p) at[z * geometry.sourcePlanes + p] = expertAt(group, k, z, p);
   }
   void readPiece(const Group &group, const Piece &piece) const;
+  void readPackPiece(const Group &group, const Piece &piece) const;
+  void readExpertDirectToSlot(const Size &size, uint32_t block, uint32_t expert, uint32_t slot) const;
+  void scatterExpertFromStaging(const Size &size, uint32_t place, uint32_t slot) const;
   void stage(uint32_t block, uint32_t capacity, ExpertStoreStats::Use &use);
+  void stagePrepacked(uint32_t block, ExpertStoreStats::Use &use);
   std::span<const uint32_t> predictedExperts(uint32_t rows, const RoutedRows &routed);
   void planAhead(uint32_t block, std::span<const uint32_t> experts, ExpertStoreStats::Use &use);
   void startAhead();
+  void startAheadPrepacked();
   // The host step after a long chunk's load for `use`: block `block`'s
   // experts that are not resident read ahead into the whole staging.
   void readBlockAhead(uint32_t block, LoadUse use);
@@ -419,6 +657,10 @@ struct ExpertStore::Impl {
   const Geometry geometry;
   const std::shared_ptr<SsdReaders> readers;
   const uint32_t cycleRows;
+  // Optional prepacked contiguous expert file (SPACK001): when present,
+  // demand reads land directly in GPU slot arenas via preadv with 0 GPU repack.
+  std::unique_ptr<ExpertPack> pack;
+  bool directPreadv = false;
   // What holds the sources open, and their checks (StreamedBlocks).
   std::shared_ptr<const void> files;
   std::vector<std::function<void()>> checks;
@@ -611,6 +853,156 @@ void ExpertStore::Impl::readPiece(const Group &group, const Piece &piece) const 
                  to.size() / projection.rowBytes, to.data());
 }
 
+void ExpertStore::Impl::readPackPiece(const Group &group, const Piece &piece) const {
+  const uint64_t fileOff = pack->recordOffset(group.block, group.expert) + piece.from;
+  uint8_t *dst =
+      static_cast<uint8_t *>(staging.contents()) + uint64_t{group.place} * pack->recordStride + piece.from;
+  preadAll(pack->fd, dst, piece.to - piece.from, fileOff);
+}
+
+void ExpertStore::Impl::scatterExpertFromStaging(const Size &size, uint32_t place, uint32_t slot) const {
+  const std::vector<metal::MetalBuffer> &regions = *size.chunks.planes();
+  const uint32_t chunk = size.chunkLayout.chunkOf(slot);
+  const uint64_t local = slot - size.chunkLayout.first(chunk);
+  const uint8_t *src = static_cast<const uint8_t *>(staging.contents()) + uint64_t{place} * pack->recordStride;
+  for (const ExpertPackRun &r : pack->runs) {
+    const uint64_t region = uint64_t{r.z} * 3 + r.p;
+    uint8_t *dst =
+        static_cast<uint8_t *>(regions[chunk * MOE_EXPERT_CHUNK_ADDRESSES + region].contents()) + local * r.bytes;
+    std::memcpy(dst, src + r.offset, static_cast<size_t>(r.bytes));
+  }
+}
+
+void ExpertStore::Impl::readExpertDirectToSlot(const Size &size, uint32_t block, uint32_t expert,
+                                               uint32_t slot) const {
+  const std::vector<metal::MetalBuffer> &regions = *size.chunks.planes();
+  const uint32_t chunk = size.chunkLayout.chunkOf(slot);
+  const uint64_t local = slot - size.chunkLayout.first(chunk);
+  const uint64_t fileOff = pack->recordOffset(block, expert);
+  if (directPreadv) {
+    std::array<iovec, 9> iovs{};
+    uintptr_t unaligned = 0;
+    const size_t n = pack->runs.size();
+    for (size_t i = 0; i < n; ++i) {
+      const ExpertPackRun &r = pack->runs[i];
+      const uint64_t region = uint64_t{r.z} * 3 + r.p;
+      uint8_t *dst =
+          static_cast<uint8_t *>(regions[chunk * MOE_EXPERT_CHUNK_ADDRESSES + region].contents()) + local * r.bytes;
+      unaligned |= reinterpret_cast<uintptr_t>(dst);
+      iovs[i] = {dst, static_cast<size_t>(r.bytes)};
+    }
+    if ((unaligned & (kHostPageBytes - 1)) == 0) {
+      preadvAll(pack->fd, std::span<iovec>{iovs.data(), n}, fileOff);
+      return;
+    }
+  }
+  thread_local std::vector<uint8_t> scratch;
+  const size_t need = static_cast<size_t>(pack->recordStride + kHostPageBytes);
+  if (scratch.size() < need) scratch.resize(need);
+  const uintptr_t base = reinterpret_cast<uintptr_t>(scratch.data());
+  uint8_t *aligned = reinterpret_cast<uint8_t *>((base + kHostPageBytes - 1) & ~(uintptr_t{kHostPageBytes} - 1));
+  preadAll(pack->fd, aligned, pack->recordStride, fileOff);
+  for (const ExpertPackRun &r : pack->runs) {
+    const uint64_t region = uint64_t{r.z} * 3 + r.p;
+    uint8_t *dst =
+        static_cast<uint8_t *>(regions[chunk * MOE_EXPERT_CHUNK_ADDRESSES + region].contents()) + local * r.bytes;
+    std::memcpy(dst, aligned + r.offset, static_cast<size_t>(r.bytes));
+  }
+}
+
+void ExpertStore::Impl::stagePrepacked(uint32_t index, ExpertStoreStats::Use &use) {
+  std::ranges::fill(taken, uint8_t{0});
+  const Size &size = sizes[blocks[index].size];
+  struct ScatterTask final {
+    uint32_t expert = 0;
+    uint32_t place = 0;
+    uint32_t slot = 0;
+    std::vector<std::pair<uint64_t, uint64_t>> missing;
+  };
+  std::vector<ScatterTask> partialScatters;
+  std::vector<ScatterTask> readyScatters;
+  std::vector<std::pair<uint32_t, uint32_t>> directReads;
+  std::vector<uint8_t> handled(shape.experts, 0);
+
+  const std::vector<Piece> &aheadPieces = ahead.reads.pieces;
+  const SsdReaders::Batch *batch = ahead.batch.get();
+  const auto reading = [&](size_t piece) { return piece < batch->taken() && !batch->ended(piece); };
+  for (size_t piece = 0, end = 0; batch && piece < aheadPieces.size(); piece = end) {
+    const uint32_t at = aheadPieces[piece].group;
+    const Group &group = ahead.reads.groups[at];
+    while (end < aheadPieces.size() && aheadPieces[end].group == at) ++end;
+    const bool routed = ahead.block == index && waiting[group.expert];
+    bool ended = true;
+    for (size_t rest = piece; rest < end; ++rest) {
+      while (routed && reading(rest)) std::this_thread::yield();
+      ended = ended && !reading(rest);
+    }
+    if (!ended) {
+      taken[group.place] = 1;
+      continue;
+    }
+    countAhead(at, piece, end);
+    if (!routed) continue;
+    size_t completedPieces = 0;
+    std::vector<std::pair<uint64_t, uint64_t>> missing;
+    for (size_t rest = piece; rest < end; ++rest) {
+      if (rest < batch->taken() && !batch->failed(rest)) {
+        ++completedPieces;
+      } else {
+        const Piece &unread = aheadPieces[rest];
+        if (!missing.empty() && missing.back().first + missing.back().second == unread.from)
+          missing.back().second += unread.to - unread.from;
+        else
+          missing.push_back({unread.from, unread.to - unread.from});
+      }
+    }
+    if (completedPieces == 0) continue; // Read straight to slot via direct preadv instead of staging.
+    handled[group.expert] = 1;
+    const uint32_t slot = blocks[index].slot[group.expert];
+    if (missing.empty()) {
+      ++use.prefetched;
+      readyScatters.push_back({group.expert, group.place, slot, {}});
+    } else {
+      partialScatters.push_back({group.expert, group.place, slot, std::move(missing)});
+    }
+  }
+
+  for (const auto &[expert, slot] : pending)
+    if (waiting[expert] && !handled[expert]) directReads.push_back({expert, slot});
+
+  const size_t nDirect = directReads.size();
+  const size_t nPartial = partialScatters.size();
+  const size_t nReady = readyScatters.size();
+  const size_t totalTasks = nDirect + nPartial + nReady;
+  if (totalTasks) {
+    std::atomic<uint64_t> bytes = 0;
+    readers->run(totalTasks, [&](size_t task) {
+      if (task < nDirect) {
+        const auto &[expert, slot] = directReads[task];
+        readExpertDirectToSlot(size, index, expert, slot);
+        bytes += pack->recordStride;
+      } else if (task < nDirect + nPartial) {
+        const ScatterTask &st = partialScatters[task - nDirect];
+        const uint64_t recOff = pack->recordOffset(index, st.expert);
+        uint8_t *placeBase = static_cast<uint8_t *>(staging.contents()) + uint64_t{st.place} * pack->recordStride;
+        for (const auto &[from, len] : st.missing) {
+          preadAll(pack->fd, placeBase + from, len, recOff + from);
+          bytes += len;
+        }
+        scatterExpertFromStaging(size, st.place, st.slot);
+      } else {
+        const ScatterTask &st = readyScatters[task - nDirect - nPartial];
+        scatterExpertFromStaging(size, st.place, st.slot);
+      }
+    });
+    use.readBytes += bytes;
+    for (const std::function<void()> &check : checks) check();
+  }
+  for (const auto &[expert, slot] : pending) waiting[expert] = 0;
+  pending.clear();
+  staged.clear();
+}
+
 // Stages a round of block `index`'s load: first the experts it routes that
 // the read-ahead began, where they are, reading what the readers had not or
 // failed to; then the others waiting, in expert order, in the lowest places
@@ -752,11 +1144,38 @@ void ExpertStore::Impl::planAhead(uint32_t index, std::span<const uint32_t> expe
 // It runs after the step let the GPU go on, where a throw would outlive the
 // command, so it does not throw: an error becomes the store's failure, which
 // the next load reports.
+void ExpertStore::Impl::startAheadPrepacked() {
+  uint32_t place = 0;
+  for (const uint32_t expert : plan.experts) {
+    if (place == places.count) break;
+    const uint32_t groupIdx = static_cast<uint32_t>(ahead.reads.groups.size());
+    ahead.reads.groups.push_back(Group{plan.block, expert, 1, place++, {}});
+    for (uint64_t from = 0; from < pack->recordStride; from += kAheadPieceBytes)
+      ahead.reads.pieces.push_back({groupIdx, 0, 0, from, std::min(from + kAheadPieceBytes, pack->recordStride)});
+  }
+  const uint32_t block = std::exchange(plan.block, kNoSlot);
+  if (ahead.reads.groups.empty()) return;
+  ahead.block = block;
+  ahead.use = plan.use;
+  ahead.counted.assign(ahead.reads.groups.size(), 0);
+  ahead.batch = readers->start(
+      ahead.reads.pieces.size(),
+      [this](size_t task) {
+        const Piece &piece = ahead.reads.pieces[task];
+        readPackPiece(ahead.reads.groups[piece.group], piece);
+      },
+      kAheadReaders);
+}
+
 void ExpertStore::Impl::startAhead() {
   std::lock_guard lock(mutex);
   if (plan.block == kNoSlot) return;
   try {
     retireAhead();
+    if (pack) {
+      startAheadPrepacked();
+      return;
+    }
     uint32_t place = 0;
     for (const uint32_t expert : plan.experts) {
       while (place < places.count && taken[place]) ++place;
@@ -1099,7 +1518,10 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, boo
     }
     // The read-ahead halts: its readers take no more pieces.
     if (ahead.batch) readers->halt(*ahead.batch);
-    stage(index, roundPlaces(rows), use);
+    if (pack)
+      stagePrepacked(index, use);
+    else
+      stage(index, roundPlaces(rows), use);
     // Once the round is staged, what comes next is read ahead while the GPU
     // repacks it: the load's experts still waiting, else the next block's
     // likely experts.
@@ -1112,10 +1534,15 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, boo
       return;
     }
     // A long chunk's next block is read ahead by the host step after its
-    // last repack (readBlockAhead).
+    // last repack (readBlockAhead), or right away when prepacked (no repack).
     if (predicted) {
       std::vector<uint32_t> experts;
       for (const uint32_t expert : predictedExperts(rows, routed))
+        if (blocks[index + 1].slot[expert] == kNoSlot) experts.push_back(expert);
+      planAhead(index + 1, experts, use);
+    } else if (pack && longChunk(rows) && index + 1 < blocks.size() && streams(index + 1)) {
+      std::vector<uint32_t> experts;
+      for (const uint32_t expert : everyExpert)
         if (blocks[index + 1].slot[expert] == kNoSlot) experts.push_back(expert);
       planAhead(index + 1, experts, use);
     }
@@ -1146,13 +1573,16 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
   Impl &impl = *impl_;
   const Geometry &geometry = impl.geometry;
   if (!options.memoryBytes || !impl.readers) throw std::invalid_argument("invalid expert store");
+  impl.pack = openExpertPack(streamed, geometry, shape, /*logFailure=*/true);
+  const uint64_t prepackedStagingBytes =
+      impl.pack ? uint64_t{prepackedPlaces(shape)} * impl.pack->recordStride : 0;
   impl.files = std::move(streamed.sources);
   impl.checks = std::move(streamed.checks);
   for (uint32_t block = 0; block < streamed.blocks.size(); ++block)
     impl.blocks.push_back(
         {.experts = std::move(streamed.blocks[block]), .slot = std::vector<uint32_t>(shape.experts, kNoSlot)});
   const uint32_t blocks = static_cast<uint32_t>(impl.blocks.size());
-  const uint64_t minimum = minimumBytesOf(geometry, blocks, shape, impl.cycleRows);
+  const uint64_t minimum = minimumBytesOf(geometry, blocks, shape, impl.cycleRows, prepackedStagingBytes);
   if (options.memoryBytes < minimum)
     throw std::invalid_argument("expert memory of " + std::to_string(options.memoryBytes >> 20) +
                                 " MiB holds fewer slots than the smallest store (" + std::to_string(minimum >> 20) +
@@ -1162,7 +1592,7 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
     throw std::invalid_argument("an expert floor of " + std::to_string(options.floorBytes >> 20) +
                                 " MiB lies outside the smallest store and the store's " +
                                 std::to_string(options.memoryBytes >> 20) + " MiB");
-  const uint64_t fixed = fixedBytesOf(geometry, blocks, shape, impl.cycleRows);
+  const uint64_t fixed = fixedBytesOf(geometry, blocks, shape, impl.cycleRows, prepackedStagingBytes);
   const uint64_t largest = options.bufferBytes && options.bufferBytes < backend.capabilities().maxBufferLengthBytes
                                ? options.bufferBytes
                                : backend.capabilities().maxBufferLengthBytes;
@@ -1264,9 +1694,32 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
     size.ownerBlock.assign(size.slots, kNoSlot);
     size.ownerExpert.assign(size.slots, kNoSlot);
   }
-  impl.places = stagingOf(geometry, shape, impl.cycleRows);
-  impl.taken.assign(impl.places.count, 0);
-  impl.staging = backend.allocateBuffer(impl.places.bytes(), metal::BufferStorage::Shared, "experts/staging");
+  if (impl.pack) {
+    impl.places = {};
+    impl.places.count = prepackedPlaces(shape);
+    impl.taken.assign(impl.places.count, 0);
+    impl.staging = backend.allocateBuffer(prepackedStagingBytes, metal::BufferStorage::Shared, "experts/staging");
+    impl.directPreadv = impl.pack->contiguousForPreadv;
+    if (impl.directPreadv && !impl.sizes.empty()) {
+      const Impl::Size &size = impl.sizes[0];
+      const std::vector<metal::MetalBuffer> &regions = *size.chunks.planes();
+      for (uint32_t chunk = 0; chunk < size.chunkLayout.floorChunks && impl.directPreadv; ++chunk)
+        for (const ExpertPackRun &r : impl.pack->runs) {
+          const uint64_t region = uint64_t{r.z} * 3 + r.p;
+          const uintptr_t ptr =
+              reinterpret_cast<uintptr_t>(regions[chunk * MOE_EXPERT_CHUNK_ADDRESSES + region].contents());
+          if ((ptr & (kHostPageBytes - 1)) != 0) impl.directPreadv = false;
+        }
+    }
+    logLine("Expert pack enabled: ", impl.pack->path.filename().string(), " (", impl.pack->fileBytes >> 20, " MiB, ",
+            impl.pack->recordStride >> 10, " KiB/expert, ", impl.directPreadv ? "direct preadv" : "buffered pread",
+            ", 0 GPU repack, ", impl.places.count, " read-ahead places / ", prepackedStagingBytes >> 20,
+            " MiB staging).");
+  } else {
+    impl.places = stagingOf(geometry, shape, impl.cycleRows);
+    impl.taken.assign(impl.places.count, 0);
+    impl.staging = backend.allocateBuffer(impl.places.bytes(), metal::BufferStorage::Shared, "experts/staging");
+  }
   const uint64_t tableBytes = uint64_t{shape.experts} * impl.blocks.size() * sizeof(uint32_t);
   impl.tables = backend.allocateBuffer(tableBytes, metal::BufferStorage::Shared, "experts/slot-tables");
   std::fill_n(static_cast<uint32_t *>(impl.tables.contents()), tableBytes / sizeof(uint32_t), MOE_SLOT_ABSENT);
@@ -1396,16 +1849,18 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
         },
         timed, gpu, startAhead, round ? std::function<void()>{} : beside,
         {impl.tables, impl.loadTables, impl.staging, impl.jobs, impl.sources, impl.grid});
-    ops::MoE::addExpertLoad(graph, impl.staging, size.chunks, impl.jobs, impl.sources, size.load,
-                            static_cast<uint32_t>(std::min<uint64_t>(routable, impl.places.count)),
-                            metal::IndirectGrid{impl.grid, 0});
+    if (!impl.pack)
+      ops::MoE::addExpertLoad(graph, impl.staging, size.chunks, impl.jobs, impl.sources, size.load,
+                              static_cast<uint32_t>(std::min<uint64_t>(routable, impl.places.count)),
+                              metal::IndirectGrid{impl.grid, 0});
   }
   // A long chunk routes nearly every expert of the next block too: once the
   // GPU has repacked the last round, the next block's experts are read ahead
   // into the whole staging, while the GPU runs this block's experts and the
   // next block's mixing, as many as the next load would otherwise read
-  // with the GPU waiting.
-  if (impl.longChunk(rows) && block + 1 < impl.blocks.size() && impl.streams(block + 1))
+  // with the GPU waiting. (With a prepacked file there is no repack, so load()
+  // already starts this read-ahead immediately.)
+  if (!impl.pack && impl.longChunk(rows) && block + 1 < impl.blocks.size() && impl.streams(block + 1))
     graph.host([impl = impl_, block, use] { impl->readBlockAhead(block + 1, use); }, timed,
                metal::HostStepGpu::Idle, startAhead);
 }
@@ -1541,11 +1996,17 @@ metal::AllocationResult ExpertStore::growTowardCap(const metal::AllocationAdmiss
 }
 
 uint64_t ExpertStore::fixedBytes(const StreamedBlocks &blocks, ops::MoeShape shape, uint32_t cycleRows) {
-  return fixedBytesOf(geometryOf(blocks, shape), static_cast<uint32_t>(blocks.blocks.size()), shape, cycleRows);
+  const Geometry g = geometryOf(blocks, shape);
+  const std::unique_ptr<ExpertPack> pack = openExpertPack(blocks, g, shape, /*logFailure=*/false);
+  const uint64_t prepackedStagingBytes = pack ? uint64_t{prepackedPlaces(shape)} * pack->recordStride : 0;
+  return fixedBytesOf(g, static_cast<uint32_t>(blocks.blocks.size()), shape, cycleRows, prepackedStagingBytes);
 }
 
 uint64_t ExpertStore::minimumBytes(const StreamedBlocks &blocks, ops::MoeShape shape, uint32_t cycleRows) {
-  return minimumBytesOf(geometryOf(blocks, shape), static_cast<uint32_t>(blocks.blocks.size()), shape, cycleRows);
+  const Geometry g = geometryOf(blocks, shape);
+  const std::unique_ptr<ExpertPack> pack = openExpertPack(blocks, g, shape, /*logFailure=*/false);
+  const uint64_t prepackedStagingBytes = pack ? uint64_t{prepackedPlaces(shape)} * pack->recordStride : 0;
+  return minimumBytesOf(g, static_cast<uint32_t>(blocks.blocks.size()), shape, cycleRows, prepackedStagingBytes);
 }
 
 metal::MetalBuffer residentExpertSlots(metal::MetalBackend &backend, uint32_t experts) {

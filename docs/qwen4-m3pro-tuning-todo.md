@@ -1,24 +1,25 @@
 # Qwen4-35B-A3B-4bit (M3 Pro / 10 GB 枠 / 200K) チューニング作業メモ & 今後の TODO
 
-## 1. 現状の到達点（2026-12-04 実測）
+## 1. 現状の到達点（2026-12-05 実測）
 
-- **対象マシン**: MacBook Pro (Apple M3 Pro / 14-core GPU / 18 GiB RAM / NVMe ランダム読込上限 ~4.17 GB/s)
-- **対象モデル**: `mlx-community/Qwen4-35B-A3B-4bit` (`--language-only`) + `RadixArk/Qwen4-35B-A3B-Dflash2`
+- **対象マシン**: MacBook Pro (Apple M3 Pro / 14-core GPU / 18 GiB RAM / NVMe 連続読込 ~5.46 GB/s)
+- **対象モデル**: `mlx-community/Qwen4-35B-A3B-4bit` (`--language-only` + `zh-ban` 出力層パッチ + `SPACK001` プリパック済エキスパート) + `RadixArk/Qwen4-35B-A3B-Dflash2`
 - **起動スクリプト**: `scripts/serve-qwen4-18gb.sh`
 - **日本語プリセット**: `presets/qwen4-ja-coding-system.txt`
-- **ExpertStore 容量**: `3,435 / 10,240` スロット (**33.5%**, 5,920 MiB) — 最適化前 (~10%) から約 3.3 倍に拡大
+- **ExpertStore 容量**: `3,485 / 10,240` スロット (**34.0%**, 5,880 MiB / 1 チャンク, ステージング 40.5 MiB) — 最適化前 (~10%) から約 3.4 倍に拡大
 - **コンテキスト運用**: 最大 200K (`204,800` トークン)。約 73K トークンまで RAM 常駐、74K〜204K は SSD スピル KV + Hot Block Cache (`487 MiB`)
 
-### 実測ベンチマーク（`--max-memory 10G --resident-kv-context 4K --ple-memory 32M --prefill-chunks 1`）
+### 実測ベンチマーク（`--max-memory 10G --resident-kv-context 4K --ple-memory 32M --prefill-chunks 1`、`SPACK001` プリパック有効 vs 無効）
 
-| シナリオ | Decode 速度 | Prefill / TTFT | Expert ヒット率 | DFlash2 採択率 | `phys_footprint` |
-|---|---:|---|---:|---:|---:|
-| 日本語コーディング（ウォーム・キャッシュ済） | **35.31 tok/s** | TTFT 0.39 s | 87.7% | 80.8% (3.20 tok/cycle) | 9.48 GB |
-| 日本語コーディング（初回） | **30.15 tok/s** | TTFT 2.04 s | 88.2% | 61.9% (2.62 tok/cycle) | 9.48 GB |
-| 28K コンテキスト（未キャッシュ Prefill 直後） | **28.19 tok/s** | 356.0 tok/s | 87.1% | 75.3% (2.72 rows/cycle) | 9.75 GB |
-| 89K コンテキスト（実スピル KV 発動・針探索） | **20.38 tok/s** | 346.6 tok/s | 87.9% | 63.4% (1.82 tok/cycle) | 10.16 GB (9.46 GiB) |
+| シナリオ | Decode（非プリパック） | Decode（`SPACK001` 有効） | 倍率 | Prefill / TTFT（有効） | `phys_footprint` |
+|---|---:|---:|---:|---|---:|
+| 日本語コーディング（初回） | 29.70 tok/s | **44.15 tok/s** | **1.49x** | TTFT 1.30 s | 9.32 GB |
+| 日本語コーディング（ウォーム） | 30.77 tok/s | **48.17 tok/s** | **1.57x** | TTFT 0.30 s | 9.32 GB |
+| 28K コンテキスト（未キャッシュ Prefill 直後） | 24.68 tok/s | **32.76 tok/s** | **1.33x** | **424.8 tok/s** (TTFT 65.5 s) | 9.72 GB |
+| 28K 直後の再コーディング（キャッシュ掃出し後） | 31.38 tok/s | **40.60 tok/s** | **1.29x** | TTFT 0.33 s | 9.72 GB |
 
 > 備考: 89K〜200K スピル時も含めて厳密に 10.0 GB (10進) 以下に抑える場合は `MAX_MEMORY=9.5G` を指定する。
+> 非プリパック構成時の 89K スピル実測は 20.38 tok/s（Prefill 346.6 tok/s、`phys_footprint` 10.16 GB / 9.46 GiB）。
 
 ### 今回適用済みの最適化
 
@@ -33,6 +34,13 @@
    - ターゲット本体と `DFlashDraft` が `lm_head` を共有するため 0 ms オーバーヘッドで両方に効き、入力埋め込み（中国語読解）および他テンソル（782 MB）は 1 バイトも変更なし。
    - 実測結果: 日本語コーディング（ウォーム）**36.75 tok/s**、医療/DB 専門解説（`temp=0.7`）**32.97 tok/s**、簡体字障害報告の読解→日本語回答（`temp=0.6`）**29.29 tok/s**、28K 長文 **25.15 tok/s**（Prefill 373.6 tok/s）。敵対的簡体字プロンプトを含め **非 JIS 簡体字混入 0.000% / UTF-8 文字化け 0 件** を確認。
    - `scripts/serve-qwen4-18gb.sh` はパッチ済みディレクトリが存在すれば自動利用（`USE_ZH_BAN=0` で元の HF キャッシュに切替可）。
+8. **MoE エキスパートのプリパック連続ファイル (`SPACK001`) + 直接スロット `preadv` ロード**: `scripts/build-expert-pack.py` + `runtime/model/ExpertStore.cpp`
+   - 1 エキスパートあたり 9 回のランダム `pread`（512 KiB × 3 + 32 KiB × 6）＋ GPU `moe_expert_load` リパックカーネルを廃止し、Splash の MDGG0001 GPU プレーン配置へ事前変換した 16 KiB ページ整列の連続ファイル（1 エキスパート = 1,728 KiB = 108 ページ、全 10,240 エキスパート = 16.88 GiB）を生成。
+   - 需要読込は `F_NOCACHE` + 6-iov `preadv()` でステージングを経由せず GPU スロットアリーナへ直接 DMA 転送（0 コピー・0 ms GPU リパック・全プリフィル 1 ラウンド完結）。
+   - ステージングを 130.4 MB → 42.5 MB（24 先読み枠）へ縮小し、浮いた ~88 MB を ExpertStore へ還元（`3,435 → 3,485` スロット、+50 枠）。
+   - 先読みも 4 ピース（512 KiB 連続）に統合されたことで decode 時の先読みヒット率が `10.8% → 19.5%` へ向上、ホストステップ `work_ms` 平均が `1.30 ms → 0.89 ms/load` へ短縮。
+   - 生成コマンド: `.venv/bin/python scripts/build-expert-pack.py`（約 51 秒、出力 `~/.cache/splash-patched/Qwen4-35B-A3B-4bit-experts.spack`、先頭エキスパートのビット完全一致検証および `sampleFnv64` 照合付き）。
+   - `scripts/serve-qwen4-18gb.sh` はパックファイルが存在すれば自動で `SPLASH_EXPERT_PACK` を設定（`USE_EXPERT_PACK=0` または `SPLASH_EXPERT_PACK=0` で無効化可）。
 
 ---
 
