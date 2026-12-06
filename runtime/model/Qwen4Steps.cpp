@@ -107,7 +107,8 @@ uint64_t keyFixedBytes(const QwenTargetGeometry &g, bool decode) {
 
 // A prefill chunk's or a decode step's tensors; a streamed PLE table's rows
 // are `pleRowBytes` each (zero for a table in memory).
-std::vector<Tensor> tensors(const QwenTargetGeometry &g, uint64_t pleRowBytes, bool decode) {
+std::vector<Tensor> tensors(const QwenTargetGeometry &g, uint64_t pleRowBytes, bool decode,
+                            Qwen4LoopScratchConfig loop) {
   const uint32_t scoreRows = decode ? g.stepRows() : prefillScoreRows(g);
   std::vector<Tensor> result{
       {&Qwen4Scratch::streams, bytesFor<float>(g.streamWidth()), 0, true},
@@ -147,6 +148,15 @@ std::vector<Tensor> tensors(const QwenTargetGeometry &g, uint64_t pleRowBytes, b
     result.push_back({&Qwen4Scratch::pleSlots, bytesFor<uint32_t>(g.pleHeads()), 0, true});
     result.push_back({&Qwen4Scratch::pleStaging, uint64_t{g.pleHeads()} * pleRowBytes, 0, true});
   }
+  if (loop.rank) {
+    result.push_back({&Qwen4Scratch::loopAnchor, bytesFor<float>(g.streamWidth()), 0, true});
+    result.push_back({&Qwen4Scratch::loopPrev, bytesFor<float>(g.streamWidth()), 0, true});
+    if (loop.cdRef) result.push_back({&Qwen4Scratch::loopCdRef, bytesFor<float>(g.streamWidth()), 0, true});
+    result.push_back({&Qwen4Scratch::loopCat, bytesFor<uint16_t>(2u * g.streamWidth()), 0, false});
+    result.push_back({&Qwen4Scratch::loopMid, bytesFor<float>(loop.rank), 0, false});
+    result.push_back({&Qwen4Scratch::loopDelta, bytesFor<float>(g.streamWidth()), 0, false});
+    result.push_back({&Qwen4Scratch::loopStats, bytesFor<float>(3u * g.hyperConnections), 0, false});
+  }
   return result;
 }
 
@@ -161,12 +171,13 @@ struct Layout final {
   uint64_t decodeBytes = 0;
 };
 
-Layout layout(const QwenTargetGeometry &g, uint64_t pleRowBytes, uint32_t chunks) {
+Layout layout(const QwenTargetGeometry &g, uint64_t pleRowBytes, uint32_t chunks, Qwen4LoopScratchConfig loop) {
   Layout result;
-  for (const Tensor &tensor : tensors(g, pleRowBytes, false))
+  for (const Tensor &tensor : tensors(g, pleRowBytes, false, loop))
     result.prefillBlocks += alignUp(bytesOf(tensor, kChunkRows)) * (tensor.carried ? chunks : 1);
   result.prefillBytes = result.prefillBlocks + alignUp(chunkBlockBytes(g)) * chunks;
-  for (const Tensor &tensor : tensors(g, pleRowBytes, true)) result.decodeBlocks += alignUp(bytesOf(tensor, decodeStorageRows(g.lanes)));
+  for (const Tensor &tensor : tensors(g, pleRowBytes, true, loop))
+    result.decodeBlocks += alignUp(bytesOf(tensor, decodeStorageRows(g.lanes)));
   result.decodePrior = result.decodeBlocks + alignUp(g.lanes * kLaneBlockBytes);
   result.decodeBytes = result.decodePrior + alignUp(bytesFor<uint32_t>(g.lanes * priorCount(g)));
   return result;
@@ -203,19 +214,21 @@ Qwen4Steps::Qwen4Steps(const Qwen4ExpWeights &weights, const QwenTargetGeometry 
   // The hash keeps at most NGRAM_EMBEDDING_MAXIMUM_NGRAM tokens of a row's n-grams.
   if (!prefillChunks_ || geometry_.pleNgram < 2 || geometry_.pleNgram > NGRAM_EMBEDDING_MAXIMUM_NGRAM)
     throw std::invalid_argument("invalid Qwen4 step geometry");
-  const Layout bytes = layout(geometry_, pleRowBytes_, prefillChunks_);
+  const Qwen4LoopScratchConfig loop{weights_.layout.isLooped() ? weights_.layout.loopRank : 0u,
+                                    weights_.layout.isLooped() && weights_.layout.loopCdOmega > 0.0F};
+  const Layout bytes = layout(geometry_, pleRowBytes_, prefillChunks_, loop);
   prefill_ = backend_.allocateBuffer(bytes.prefillBytes, metal::BufferStorage::Shared, "qwen4-prefill-scratch");
   decode_ = backend_.allocateBuffer(bytes.decodeBytes, metal::BufferStorage::Shared, "qwen4-decode-scratch");
   prefillBlocksOffset_ = bytes.prefillBlocks;
   decodeBlocksOffset_ = bytes.decodeBlocks;
   decodePriorOffset_ = bytes.decodePrior;
   uint64_t cursor = 0;
-  for (const Tensor &tensor : tensors(geometry_, pleRowBytes_, false)) {
+  for (const Tensor &tensor : tensors(geometry_, pleRowBytes_, false, loop)) {
     prefillTensors_.push_back({tensor.field, tensor.rowBytes, tensor.fixedBytes, tensor.carried, cursor});
     cursor += alignUp(bytesOf(tensor, kChunkRows)) * (tensor.carried ? prefillChunks_ : 1);
   }
   cursor = 0;
-  for (const Tensor &tensor : tensors(geometry_, pleRowBytes_, true)) {
+  for (const Tensor &tensor : tensors(geometry_, pleRowBytes_, true, loop)) {
     decodeTensors_.push_back({tensor.field, tensor.rowBytes, tensor.fixedBytes, tensor.carried, cursor});
     cursor += alignUp(bytesOf(tensor, decodeStorageRows(geometry_.lanes)));
   }
@@ -226,8 +239,8 @@ Qwen4Steps::Qwen4Steps(const Qwen4ExpWeights &weights, const QwenTargetGeometry 
 }
 
 QwenTargetScratchBytes Qwen4Steps::scratchBytes(const QwenTargetGeometry &geometry, uint64_t tableRowBytes,
-                                                uint32_t prefillChunks) {
-  const Layout bytes = layout(geometry, tableRowBytes, prefillChunks);
+                                                uint32_t prefillChunks, Qwen4LoopScratchConfig loop) {
+  const Layout bytes = layout(geometry, tableRowBytes, prefillChunks, loop);
   return {bytes.prefillBytes, bytes.decodeBytes};
 }
 

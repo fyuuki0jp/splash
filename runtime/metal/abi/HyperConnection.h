@@ -64,3 +64,24 @@ struct HyperStreamMeanParams {
 
 static_assert(sizeof(HyperStreamMeanParams) == 24,
               "hyper-connection stream mean parameters are 24 bytes on both sides");
+
+// Flags for Qwen4LoopParams.flags (Looped-Qwen4 workspace entry & cross-pass mixer).
+#define QWEN4_LOOP_FLAG_MUL_REF_RMS 1u
+#define QWEN4_LOOP_FLAG_DELTA_RMS_MATCH 2u
+
+// Parameters for Looped-Qwen4 (Open-Channel v4 pure-recurrence adapter) kernels:
+// workspace entry (anchor + prev -> streams), cross-pass mixer (streams + prev -> streams),
+// and optional LoopCD-Hidden extrapolation.
+struct Qwen4LoopParams {
+  uint32_t rows;
+  uint32_t hidden;    // D (e.g. 2048)
+  uint32_t streams;   // hc (4)
+  uint32_t in_width;  // K: 2*hc*D (entry) or hc*D (mixer)
+  uint32_t rank;      // R (e.g. 128)
+  uint32_t flags;     // QWEN4_LOOP_FLAG_*
+  float eps;          // 1e-6f
+  float omega;        // LoopCD-Hidden omega (0 = off)
+};
+
+static_assert(sizeof(Qwen4LoopParams) == 32,
+              "Qwen4 loop parameters are 32 bytes on both sides");

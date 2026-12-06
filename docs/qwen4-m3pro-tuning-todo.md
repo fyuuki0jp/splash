@@ -44,6 +44,14 @@
 9. **Unharnessed × Docker 6 タスク評価 & サンプリング最適化**: `eval/unharnessed/` + `scripts/serve-qwen4-18gb.sh` + `presets/qwen4-ja-coding-system.txt`
    - 隔離 Docker (`linux/arm64`, Colima 2 GiB) 上の Unharnessed (`ipython` 1 ツール REPL) で 6 タスク実践コーディング評価スイートを構築・実測（実エージェント稼働時 **30.1〜33.5 tok/s**、75K コンテキスト実 KV スピル時 **36.2 tok/s**、簡体字混入 **0/596**、`phys_footprint` **9.3〜9.6 GB**）。
    - 6 プリセット比較の結果、思考予算による強制切断 (`--thinking-token-budget`) を使わず、`--default-reasoning-effort high` + `temperature=0.6, top_p=0.95, top_k=20, presence_penalty=1.0` を既定化（`frequency_penalty` は DFlash2 ドラフトとの分布乖離で `tok/cycle` が半減するため非推奨）。また `presets/qwen4-ja-coding-system.txt` に `<think>` 内へのコード全文下書き抑止ルールを追記。
+10. **`Looped-Qwen4-35B-A3B` (`v4` Pure-Recurrence Adapter) の Splash ネイティブ実装**: `runtime/metal/kernels/shared/hyper_connection.metal`, `runtime/ops/HyperConnection.{hpp,cpp}`, `runtime/model/{Qwen4Exp,Qwen4Steps,Qwen4ExpTarget,ModelDescriptor,ModelSizing}`, `scripts/serve-qwen4-18gb.sh`
+    - `sliderforthewin/Looped-Qwen4-35B-A3B`（Open-Channel `v4`・24 MB・LoRA ゼロ・ベース重み 100% 非変更）を `runtime/engine` の行数増ゼロ (`35249 / 35249`) で実装。コア `L12..27` を `T=2`（56 層: 42 GDN + 14 QSA）または `T=3`（72 層: 54 GDN + 18 QSA）反復し、`FourStreamWorkspaceEntry`（`rms_match` + `delta_rms_match`）・`GroupedCrossPassMixer` (`[15, 19, 23, 27]`)・任意の `LoopCD-Hidden` を専用 Metal カーネルで実行。DFlash2 `target_layer_ids` を最終パス適用層へ自動リマップし、永続 KV キャッシュも `T=1/T=2/T=3` ごとに自動分離。
+    - **Metal 数値検証**: `qwen4-kernels` に CPU 倍精度リファレンス比較テストを追加（copy: 0, cross-pass mixer: `max diff 0.000000`, LoopCD-Hidden: `1e-6`, workspace entry: `1.8e-5〜1.08e-4`）。`qwen4-kernels`, `expert-store`, `engine-memory-plan`, `check_architecture.py` 全件 PASS。
+    - **M3 Pro 18 GB (`--max-memory 10G`, `SPACK001`, 200K context) 実機比較（同一 5 問・決定論 `effort=none, temp=0.0, pp=0.0`）**:
+      - **`T=1` (40 層・既定)**: `3,485` スロット (34%), `phys_footprint` **8.90 GB**, 純デコード **40.6 tok/s** (最大 **43.7**), DFlash2 **3.86 tok/cyc**
+      - **`T=2` (56 層・`LOOP_ADAPTER=t2`, 1.40× 深度)**: `3,110` スロット (30%), `phys_footprint` **8.61 GB**, 純デコード **32.4 tok/s** (最大 **35.3**), DFlash2 **3.98 tok/cyc**（1.4× の層数で速度低下は -20% のみ・30 tok/s 超を維持、非再帰 25K-node Tarjan SCC をゼロ CoT 一発 PASS）
+      - **`T=3` (72 層・`LOOP_ADAPTER=t3`, 1.80× 深度)**: `2,898` スロット (28%), `phys_footprint` **8.37 GB**, 純デコード **25.6 tok/s** (最大 **28.4**), DFlash2 **3.80 tok/cyc**（同じく非再帰 25K-node Tarjan SCC をゼロ CoT 一発 PASS）
+    - 起動例: `LOOP_ADAPTER=t2 bash scripts/serve-qwen4-18gb.sh` / `LOOP_ADAPTER=t3 bash scripts/serve-qwen4-18gb.sh`（既定は `off` で最大速度優先、`SPLASH_LOOP_ADAPTER=/path/to/dir`, `LOOP_DEPTH=`, `LOOP_CD_OMEGA=` も対応）。
 
 ---
 

@@ -38,6 +38,8 @@
 
 namespace splash::model {
 
+struct GgufTargetPlan;
+struct SafetensorsTargetPlan;
 struct SparseRowStoreOptions;
 
 struct Qwen4ExpLayout final : QwenHybridLayout {
@@ -57,6 +59,52 @@ struct Qwen4ExpLayout final : QwenHybridLayout {
   // reference's config seed, whose default (1234) every release keeps and no
   // config.json states.
   uint64_t pleSeed = 1234;
+  // Optional Looped-Qwen4 sidecar adapter (e.g. Looped-Qwen4-35B-A3B v4):
+  // when loopPasses > 1, weightLayers holds the checkpoint's layer count (40),
+  // while layers holds total logical applications (56 for T=2, 72 for T=3).
+  uint32_t weightLayers = 0;
+  uint32_t loopStart = 0;
+  uint32_t loopEnd = 0;
+  uint32_t loopPasses = 1;
+  uint32_t loopRank = 0;
+  uint32_t loopFlags = QWEN4_LOOP_FLAG_DELTA_RMS_MATCH;
+  float loopCdOmega = 0.0F;
+  uint64_t loopAdapterBytes = 0;
+  std::array<uint32_t, 16> loopMixerLayers{};
+  uint32_t loopMixerCount = 0;
+  std::array<char, 512> loopAdapterPath{};
+  std::array<char, 65> loopAdapterSha256{};
+
+  [[nodiscard]] constexpr uint32_t actualWeightLayers() const noexcept { return weightLayers ? weightLayers : layers; }
+  [[nodiscard]] constexpr bool isLooped() const noexcept {
+    return loopPasses > 1 && loopEnd > loopStart && loopRank > 0;
+  }
+  [[nodiscard]] constexpr uint32_t loopCoreLayers() const noexcept { return loopEnd - loopStart; }
+  [[nodiscard]] constexpr uint32_t weightLayer(uint32_t app) const noexcept {
+    if (!isLooped() || app < loopStart) return app;
+    const uint32_t rel = app - loopStart;
+    const uint32_t core = loopCoreLayers();
+    if (rel < loopPasses * core) return loopStart + rel % core;
+    return app - (loopPasses - 1) * core;
+  }
+  [[nodiscard]] constexpr uint32_t loopPass(uint32_t app) const noexcept {
+    if (!isLooped() || app < loopStart) return 0;
+    const uint32_t rel = app - loopStart;
+    const uint32_t core = loopCoreLayers();
+    const uint32_t p = rel / core;
+    return p < loopPasses ? p : 0;
+  }
+  [[nodiscard]] constexpr bool inLoopCore(uint32_t app) const noexcept {
+    return isLooped() && app >= loopStart && app < loopStart + loopPasses * loopCoreLayers();
+  }
+  [[nodiscard]] constexpr bool isCoreEntry(uint32_t app) const noexcept {
+    return inLoopCore(app) && weightLayer(app) == loopStart;
+  }
+  [[nodiscard]] constexpr bool isCoreExit(uint32_t app) const noexcept {
+    return inLoopCore(app) && weightLayer(app) + 1 == loopEnd;
+  }
+  [[nodiscard]] std::string_view loopAdapterDir() const noexcept { return std::string_view(loopAdapterPath.data()); }
+  [[nodiscard]] std::string_view loopSha256() const noexcept { return std::string_view(loopAdapterSha256.data()); }
 
   // Qwen3.8-Flash-Next's, its first family (kFamilies).
   constexpr Qwen4ExpLayout()
@@ -240,6 +288,38 @@ struct Qwen4ExpLayerWeights final {
   std::optional<Qwen4PleWeights> ple;
 };
 
+struct Qwen4LoopEntryWeights final {
+  metal::MetalBuffer normS;
+  metal::MetalBuffer normA;
+  metal::MetalBuffer aT; // bf16 [rank, 2 * streamWidth]
+  metal::MetalBuffer b;  // bf16 [rank, streamWidth]
+  std::vector<metal::MetalBuffer> gsTanh;
+  std::vector<metal::MetalBuffer> gm;
+  uint32_t rank = 0;
+};
+
+struct Qwen4LoopMixerWeights final {
+  uint32_t layerId = 0;
+  metal::MetalBuffer norm;
+  metal::MetalBuffer aT; // bf16 [rank, streamWidth]
+  metal::MetalBuffer b;  // bf16 [rank, streamWidth]
+  std::vector<metal::MetalBuffer> onePlusDkappa;
+  std::vector<metal::MetalBuffer> gamma;
+  uint32_t rank = 0;
+};
+
+struct Qwen4LoopWeights final {
+  Qwen4LoopEntryWeights entry;
+  std::vector<Qwen4LoopMixerWeights> mixers;
+  uint32_t flags = QWEN4_LOOP_FLAG_DELTA_RMS_MATCH;
+
+  [[nodiscard]] const Qwen4LoopMixerWeights *mixerAt(uint32_t weightLayer) const noexcept {
+    for (const Qwen4LoopMixerWeights &m : mixers)
+      if (m.layerId == weightLayer) return &m;
+    return nullptr;
+  }
+};
+
 struct Qwen4ExpWeights final : QwenTargetWeightsBase {
   Qwen4ExpLayout layout;
   std::vector<Qwen4ExpLayerWeights> layers;
@@ -251,7 +331,11 @@ struct Qwen4ExpWeights final : QwenTargetWeightsBase {
   ops::EmbeddingWeights pleTable;
   uint32_t pleFormat = 0;
   Qwen4PleHash pleHash;
+  std::optional<Qwen4LoopWeights> loop;
 };
+
+[[nodiscard]] SafetensorsTargetPlan safetensorsTargetPlan(const Qwen4ExpLayout &layout);
+[[nodiscard]] GgufTargetPlan ggufTargetPlan(const Qwen4ExpLayout &layout);
 
 [[nodiscard]] Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend, Qwen4ExpLayout layout,
                                                   const QwenTargetFiles &files);

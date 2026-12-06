@@ -58,6 +58,44 @@ struct HyperConnection final {
   // draft.
   static void addStreamMean(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer destination,
                             RowRegion to, HyperShape shape, uint32_t rows);
+
+  // Looped-Qwen4 (Open-Channel v4 pure-recurrence adapter) ops on fp32 [rows, streams, hidden].
+  struct LoopScratch final {
+    metal::MetalBuffer cat;   // bf16 [rows, 2 * streams * hidden]
+    metal::MetalBuffer mid;   // f32  [rows, rank]
+    metal::MetalBuffer delta; // f32  [rows, streams * hidden]
+    metal::MetalBuffer stats; // f32  [rows, streams * 3]
+  };
+  struct LoopEntryWeights final {
+    metal::MetalBuffer normS;  // f32  [streams, hidden]
+    metal::MetalBuffer normA;  // f32  [streams, hidden]
+    metal::MetalBuffer aT;     // bf16 [rank, 2 * streams * hidden]
+    metal::MetalBuffer b;      // bf16 [rank, streams * hidden]
+    metal::MetalBuffer gsTanh; // f32  [streams, hidden]
+    metal::MetalBuffer gm;     // f32  [streams, hidden]
+    uint32_t rank = 0;
+    uint32_t flags = QWEN4_LOOP_FLAG_DELTA_RMS_MATCH;
+  };
+  struct LoopMixerWeights final {
+    metal::MetalBuffer norm;          // f32  [streams, hidden]
+    metal::MetalBuffer aT;            // bf16 [rank, streams * hidden]
+    metal::MetalBuffer b;             // bf16 [rank, streams * hidden]
+    metal::MetalBuffer onePlusDkappa; // f32  [streams, hidden]
+    metal::MetalBuffer gamma;         // f32  [streams, hidden]
+    uint32_t rank = 0;
+    uint32_t flags = QWEN4_LOOP_FLAG_DELTA_RMS_MATCH;
+  };
+
+  static void addLoopCopy(metal::CommandGraph &graph, metal::MetalBuffer src, metal::MetalBuffer dst,
+                          HyperShape shape, uint32_t rows);
+  static void addLoopWorkspaceEntry(metal::CommandGraph &graph, metal::MetalBuffer anchor, metal::MetalBuffer prev,
+                                    metal::MetalBuffer streamsOut, const LoopEntryWeights &weights,
+                                    const LoopScratch &scratch, HyperShape shape, uint32_t rows);
+  static void addLoopCrossPassMixer(metal::CommandGraph &graph, metal::MetalBuffer streamsInOut, metal::MetalBuffer src,
+                                    const LoopMixerWeights &weights, const LoopScratch &scratch, HyperShape shape,
+                                    uint32_t rows);
+  static void addLoopCdHidden(metal::CommandGraph &graph, metal::MetalBuffer streamsInOut, metal::MetalBuffer ref,
+                              float omega, HyperShape shape, uint32_t rows);
 };
 
 } // namespace splash::ops

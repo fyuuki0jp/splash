@@ -23,6 +23,9 @@ set -euo pipefail
 #   USE_ZH_BAN=auto                          Auto-use ~/.cache/splash-patched/Qwen4-35B-A3B-4bit-zh-ban if present (0 to disable)
 #   USE_EXPERT_PACK=auto                     Auto-use ~/.cache/splash-patched/Qwen4-35B-A3B-4bit-experts.spack if present (0 to disable)
 #   SPLASH_EXPERT_PACK=/path/to/experts.spack Explicit prepacked SPACK001 file (0/off to disable)
+#   LOOP_ADAPTER=off                         Optional Looped-Qwen4-35B-A3B v4 adapter: off | t2 (56L) | t3 (72L) | /path/to/dir
+#   LOOP_DEPTH=                              Optional pass depth override (1..num_passes, forwarded to SPLASH_LOOP_DEPTH)
+#   LOOP_CD_OMEGA=                           Optional LoopCD-Hidden omega in [0, 1] (forwarded to SPLASH_LOOP_CD_OMEGA)
 #   DRAFT_MODEL=/path/to/custom-dflash2      Optional custom/fine-tuned DFlash2 draft
 #   MAX_MEMORY=10G                           Metal+PLE budget (use 9.5G for strict <=10.0 GB decimal RSS)
 #   MAX_CONTEXT=200K                         Context window (default: 200K)
@@ -71,6 +74,23 @@ if [[ -z "${SPLASH_EXPERT_PACK+x}" ]]; then
     export SPLASH_EXPERT_PACK="${DEFAULT_EXPERT_PACK}"
     echo "Using prepacked MoE experts: ${SPLASH_EXPERT_PACK} (set USE_EXPERT_PACK=0 to disable)" >&2
   fi
+fi
+
+LOOP_ADAPTER="${LOOP_ADAPTER:-off}"
+DEFAULT_LOOP_ROOT="${HOME}/.cache/splash-patched/Looped-Qwen4-35B-A3B"
+if [[ -z "${SPLASH_LOOP_ADAPTER+x}" && "${LOOP_ADAPTER}" != "off" && "${LOOP_ADAPTER}" != "0" ]]; then
+  case "${LOOP_ADAPTER}" in
+    t2|T2) export SPLASH_LOOP_ADAPTER="${DEFAULT_LOOP_ROOT}/mlx/default_t2" ;;
+    t3|T3) export SPLASH_LOOP_ADAPTER="${DEFAULT_LOOP_ROOT}/mlx/default_t3" ;;
+    *) export SPLASH_LOOP_ADAPTER="${LOOP_ADAPTER}" ;;
+  esac
+  echo "Using Looped-Qwen4 adapter: ${SPLASH_LOOP_ADAPTER}" >&2
+fi
+if [[ -n "${LOOP_DEPTH:-}" && -z "${SPLASH_LOOP_DEPTH+x}" ]]; then
+  export SPLASH_LOOP_DEPTH="${LOOP_DEPTH}"
+fi
+if [[ -n "${LOOP_CD_OMEGA:-}" && -z "${SPLASH_LOOP_CD_OMEGA+x}" ]]; then
+  export SPLASH_LOOP_CD_OMEGA="${LOOP_CD_OMEGA}"
 fi
 
 ARGS=(

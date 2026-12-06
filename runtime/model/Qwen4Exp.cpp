@@ -2,12 +2,17 @@
 #include "model/GgufFile.hpp"
 #include "model/GgufTarget.hpp"
 #include "model/QwenTargetLoader.hpp"
+#include "model/SafetensorsCheckpoint.hpp"
 #include "model/SafetensorsImage.hpp"
+#include "model/SafetensorsTarget.hpp"
 #include "model/SparseRowStore.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
 #include <optional>
 #include <span>
 #include <string>
@@ -62,11 +67,115 @@ Qwen4IndexerWeights readIndexer(WeightFile &file, const BlockTargetFormat &forma
 // kPleMaximumNgram tokens that feeds a GDN layer. loadQwenTarget checks the
 // hybrid's (requireQwenLayout).
 void requireQwen4Layout(const Qwen4ExpLayout &layout) {
+  const uint32_t weightLayers = layout.actualWeightLayers();
   if (!layout.hyperConnections || !layout.hyperRank || !layout.indexerHeads || !layout.indexerHeadDimension ||
       !layout.indexerTopBlocks || !layout.indexerBlockTokens || layout.pleNgram < 2 ||
       layout.pleNgram > kPleMaximumNgram || !layout.pleHeadsPerNgram || !layout.pleHeadDimension ||
-      !layout.pleConvolutionTaps || layout.pleLayer >= layout.layers || layout.isFullAttentionLayer(layout.pleLayer))
+      !layout.pleConvolutionTaps || layout.pleLayer >= weightLayers || layout.isFullAttentionLayer(layout.pleLayer))
     throw WeightStoreError("Qwen4 layout is inconsistent");
+  if (layout.isLooped()) {
+    if (layout.loopStart >= layout.loopEnd || layout.loopEnd > weightLayers ||
+        layout.loopStart % layout.fullAttentionPeriod != 0 || layout.loopEnd % layout.fullAttentionPeriod != 0 ||
+        layout.layers != weightLayers + (layout.loopPasses - 1) * layout.loopCoreLayers() ||
+        layout.pleLayer >= layout.loopStart)
+      throw WeightStoreError("Qwen4 loop layout is inconsistent");
+  }
+}
+
+metal::MetalBuffer readLoopF32(metal::MetalBackend &backend, const SafetensorsCheckpoint &ckpt,
+                               const std::string &name, uint32_t hc, uint32_t hidden, std::string_view label) {
+  const SourceTensor &t = ckpt.require(name);
+  if (t.dtype != "F32" || t.shape != std::vector<uint64_t>{hc, hidden})
+    throw WeightStoreError("loop adapter tensor shape/dtype mismatch: " + name);
+  metal::MetalBuffer buf = backend.allocateBuffer(t.bytes, metal::BufferStorage::Shared, label);
+  t.read(0, std::span(static_cast<uint8_t *>(buf.contents()), t.bytes));
+  return buf;
+}
+
+metal::MetalBuffer readLoopF32PreferTanh(metal::MetalBackend &backend, const SafetensorsCheckpoint &ckpt,
+                                         const std::string &baseName, uint32_t hc, uint32_t hidden,
+                                         std::string_view label) {
+  const std::string tanhName = baseName + "_tanh";
+  return readLoopF32(backend, ckpt, ckpt.find(tanhName) ? tanhName : baseName, hc, hidden, label);
+}
+
+// Reads BF16 [inDim, rank] and transposes to BF16 [rank, inDim] on host once at load time.
+metal::MetalBuffer readLoopBf16Transposed(metal::MetalBackend &backend, const SafetensorsCheckpoint &ckpt,
+                                          const std::string &name, uint32_t inDim, uint32_t rank,
+                                          std::string_view label) {
+  const SourceTensor &t = ckpt.require(name);
+  if (t.dtype != "BF16" || t.shape != std::vector<uint64_t>{inDim, rank})
+    throw WeightStoreError("loop adapter tensor shape/dtype mismatch: " + name);
+  std::vector<uint16_t> raw(uint64_t{inDim} * rank);
+  t.read(0, std::span(reinterpret_cast<uint8_t *>(raw.data()), t.bytes));
+  metal::MetalBuffer buf = backend.allocateBuffer(t.bytes, metal::BufferStorage::Shared, label);
+  auto *dst = static_cast<uint16_t *>(buf.contents());
+  for (uint32_t k = 0; k < inDim; ++k)
+    for (uint32_t r = 0; r < rank; ++r) dst[uint64_t{r} * inDim + k] = raw[uint64_t{k} * rank + r];
+  return buf;
+}
+
+metal::MetalBuffer readLoopBf16Direct(metal::MetalBackend &backend, const SafetensorsCheckpoint &ckpt,
+                                      const std::string &name, uint32_t rows, uint32_t cols,
+                                      std::string_view label) {
+  const SourceTensor &t = ckpt.require(name);
+  if (t.dtype != "BF16" || t.shape != std::vector<uint64_t>{rows, cols})
+    throw WeightStoreError("loop adapter tensor shape/dtype mismatch: " + name);
+  metal::MetalBuffer buf = backend.allocateBuffer(t.bytes, metal::BufferStorage::Shared, label);
+  t.read(0, std::span(static_cast<uint8_t *>(buf.contents()), t.bytes));
+  return buf;
+}
+
+Qwen4LoopWeights loadQwen4LoopWeights(metal::MetalBackend &backend, const Qwen4ExpLayout &layout) {
+  const std::filesystem::path dir(layout.loopAdapterDir());
+  const SafetensorsCheckpoint ckpt(dir);
+  const uint32_t hc = layout.hyperConnections;
+  const uint32_t hidden = layout.hiddenSize;
+  const uint32_t width = layout.streamWidth();
+  const uint32_t rank = layout.loopRank;
+  const uint32_t passSlots = layout.loopPasses - 1;
+
+  Qwen4LoopWeights loop;
+  loop.flags = layout.loopFlags;
+  loop.entry.rank = rank;
+  loop.entry.normS = readLoopF32(backend, ckpt, "workspace_entry.norm_s.weight", hc, hidden, "loop-entry-norm-s");
+  loop.entry.normA = readLoopF32(backend, ckpt, "workspace_entry.norm_a.weight", hc, hidden, "loop-entry-norm-a");
+  loop.entry.aT = readLoopBf16Transposed(backend, ckpt, "workspace_entry.entry_a_t", 2u * width, rank, "loop-entry-a");
+  loop.entry.b = readLoopBf16Direct(backend, ckpt, "workspace_entry.entry_b_t", rank, width, "loop-entry-b");
+  loop.entry.gsTanh.reserve(passSlots);
+  loop.entry.gm.reserve(passSlots);
+  for (uint32_t p = 1; p < layout.loopPasses; ++p) {
+    const std::string prefix = "pass." + std::to_string(p) + ".workspace_entry.";
+    loop.entry.gsTanh.push_back(readLoopF32(backend, ckpt, prefix + "gs_tanh", hc, hidden, "loop-entry-gs"));
+    loop.entry.gm.push_back(readLoopF32PreferTanh(backend, ckpt, prefix + "gm", hc, hidden, "loop-entry-gm"));
+  }
+
+  loop.mixers.reserve(layout.loopMixerCount);
+  for (uint32_t i = 0; i < layout.loopMixerCount; ++i) {
+    const uint32_t lid = layout.loopMixerLayers[i];
+    const std::string lidStr = std::to_string(lid);
+    Qwen4LoopMixerWeights m;
+    m.layerId = lid;
+    const SourceTensor &aTensor = ckpt.require("mixer." + lidStr + ".mix_a_t");
+    if (aTensor.shape.size() != 2 || aTensor.shape[0] != width)
+      throw WeightStoreError("loop mixer mix_a_t shape mismatch at layer " + lidStr);
+    m.rank = static_cast<uint32_t>(aTensor.shape[1]);
+    if (m.rank > rank)
+      throw WeightStoreError("loop mixer rank exceeds workspace entry rank at layer " + lidStr);
+    m.norm = readLoopF32(backend, ckpt, "mixer." + lidStr + ".norm.weight", hc, hidden, "loop-mixer-norm");
+    m.aT = readLoopBf16Transposed(backend, ckpt, "mixer." + lidStr + ".mix_a_t", width, m.rank, "loop-mixer-a");
+    m.b = readLoopBf16Direct(backend, ckpt, "mixer." + lidStr + ".mix_b_t", m.rank, width, "loop-mixer-b");
+    m.onePlusDkappa.reserve(passSlots);
+    m.gamma.reserve(passSlots);
+    for (uint32_t p = 1; p < layout.loopPasses; ++p) {
+      const std::string prefix = "pass." + std::to_string(p) + ".mixer." + lidStr + ".";
+      m.onePlusDkappa.push_back(
+          readLoopF32PreferTanh(backend, ckpt, prefix + "one_plus_dkappa", hc, hidden, "loop-mixer-dk"));
+      m.gamma.push_back(readLoopF32PreferTanh(backend, ckpt, prefix + "gamma", hc, hidden, "loop-mixer-gamma"));
+    }
+    loop.mixers.push_back(std::move(m));
+  }
+  return loop;
 }
 
 // The PLE hash of the multipliers, heads' offsets and sizes and table rows
@@ -208,6 +317,25 @@ std::vector<uint64_t> qwen4PleMultipliers(const Qwen4ExpLayout &layout) {
   return multipliers;
 }
 
+SafetensorsTargetPlan safetensorsTargetPlan(const Qwen4ExpLayout &layout) {
+  QwenHybridLayout base = layout;
+  base.layers = layout.actualWeightLayers();
+  return {base.layers, base.leadingDenseLayers,
+          [base](const SafetensorsCheckpoint &checkpoint, gguf::PlanOptions options) {
+            const safetensors::NormStorage norms = safetensors::normStorage(checkpoint, base);
+            return SafetensorsTargetPlan::Images{safetensors::planImages(checkpoint, base, norms, options),
+                                                 safetensors::float32Norms(norms, base)};
+          }};
+}
+
+GgufTargetPlan ggufTargetPlan(const Qwen4ExpLayout &layout) {
+  QwenHybridLayout base = layout;
+  base.layers = layout.actualWeightLayers();
+  return {base.layers, base.leadingDenseLayers, [base](const GgufFile &file, gguf::PlanOptions options) {
+            return gguf::planImages(file, Qwen4ExpLayout::ggufArchitecture, base, options);
+          }};
+}
+
 Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend, Qwen4ExpLayout layout,
                                     const QwenTargetFiles &files) {
   requireQwen4Layout(layout);
@@ -218,9 +346,10 @@ Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend, Qwen4ExpLayout
         // The PLE hash first, from the GGUF's metadata or the checkpoint's
         // buffers, before any image loads.
         result.pleHash = readPleHash(loader, layout);
-        result.layers.reserve(layout.layers);
+        const uint32_t weightLayers = layout.actualWeightLayers();
+        result.layers.reserve(weightLayers);
         const uint32_t streams = layout.streamWidth();
-        for (uint32_t index = 0; index < layout.layers; ++index) {
+        for (uint32_t index = 0; index < weightLayers; ++index) {
           const bool fullAttention = layout.isFullAttentionLayer(index);
           WeightFile file = loader.layer(index);
           Qwen4ExpLayerWeights &layer = result.layers.emplace_back();
@@ -269,6 +398,22 @@ Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend, Qwen4ExpLayout
                                                layout.pleHeadDimension, "ple-table");
           file.finish();
           result.files.push_back(file.record());
+        }
+        if (layout.isLooped()) {
+          result.loop = loadQwen4LoopWeights(backend, layout);
+          result.files.push_back(WeightFileRecord{
+              .relativePath = "loop_adapter_mlx.safetensors",
+              .magic = "LOOPV4",
+              .layer = layout.loopPasses,
+              .type = layout.loopFlags,
+              .declaredBytes = layout.loopAdapterBytes,
+              .contentIdentity = std::string(layout.loopSha256()),
+              .formats = "T=" + std::to_string(layout.loopPasses) + ",cd=" + std::to_string(layout.loopCdOmega),
+          });
+          std::fprintf(stderr,
+                       "Qwen4 loop adapter active: T=%u core=[%u,%u) apps=%u (GDN=%u QSA=%u) mixers=%u rank=%u cd=%.2f\n",
+                       layout.loopPasses, layout.loopStart, layout.loopEnd, layout.layers, layout.gdnLayerCount(),
+                       layout.attentionLayerCount(), layout.loopMixerCount, layout.loopRank, layout.loopCdOmega);
         }
         return result;
       });

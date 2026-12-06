@@ -129,4 +129,93 @@ void HyperConnection::addStreamMean(metal::CommandGraph &graph, metal::MetalBuff
             {rows, groups(shape.hidden), 1}, {kThreads, 1, 1});
 }
 
+void HyperConnection::addLoopCopy(metal::CommandGraph &graph, metal::MetalBuffer src, metal::MetalBuffer dst,
+                                  HyperShape shape, uint32_t rows) {
+  requireShape(shape);
+  requireBytes(src, streamBytes(shape, rows), "loop copy src");
+  requireBytes(dst, streamBytes(shape, rows), "loop copy dst");
+  const uint64_t total = uint64_t{rows} * shape.width();
+  const uint32_t vecs = static_cast<uint32_t>((total + 3) / 4);
+  const Qwen4LoopParams params{rows, shape.hidden, shape.streams, shape.width(), 0, 0, 1e-6f, 0.0f};
+  graph.add("qwen4_loop_copy_f32", {std::move(src), std::move(dst)}, params, {groups(vecs), 1, 1}, {kThreads, 1, 1});
+}
+
+void HyperConnection::addLoopWorkspaceEntry(metal::CommandGraph &graph, metal::MetalBuffer anchor,
+                                            metal::MetalBuffer prev, metal::MetalBuffer streamsOut,
+                                            const LoopEntryWeights &weights, const LoopScratch &scratch,
+                                            HyperShape shape, uint32_t rows) {
+  requireShape(shape);
+  if (!weights.rank || (shape.hidden & 3u) != 0u)
+    throw std::invalid_argument("invalid Qwen4 loop workspace entry shape");
+  const uint32_t width = shape.width();
+  const uint32_t inWidth = 2u * width;
+  requireBytes(anchor, streamBytes(shape, rows), "loop entry anchor");
+  requireBytes(prev, streamBytes(shape, rows), "loop entry prev");
+  requireBytes(streamsOut, streamBytes(shape, rows), "loop entry output");
+  requireBytes(weights.normS, uint64_t{width} * sizeof(float), "loop entry normS");
+  requireBytes(weights.normA, uint64_t{width} * sizeof(float), "loop entry normA");
+  requireBytes(weights.aT, uint64_t{weights.rank} * inWidth * sizeof(uint16_t), "loop entry aT");
+  requireBytes(weights.b, uint64_t{weights.rank} * width * sizeof(uint16_t), "loop entry b");
+  requireBytes(weights.gsTanh, uint64_t{width} * sizeof(float), "loop entry gsTanh");
+  requireBytes(weights.gm, uint64_t{width} * sizeof(float), "loop entry gm");
+  requireBytes(scratch.cat, bfloat16Bytes(rows, inWidth), "loop entry cat");
+  requireBytes(scratch.mid, uint64_t{rows} * weights.rank * sizeof(float), "loop entry mid");
+  requireBytes(scratch.delta, streamBytes(shape, rows), "loop entry delta");
+  requireBytes(scratch.stats, uint64_t{rows} * shape.streams * 3u * sizeof(float), "loop entry stats");
+
+  const Qwen4LoopParams params{rows, shape.hidden, shape.streams, inWidth, weights.rank, weights.flags, 1e-6f, 0.0f};
+  graph.add("qwen4_loop_entry_norm_concat",
+            {anchor, prev, weights.normS, weights.normA, scratch.cat, scratch.stats}, params,
+            {1, shape.streams, rows}, {kThreads, 1, 1});
+  graph.add("qwen4_loop_down_proj", {scratch.cat, weights.aT, scratch.mid}, params,
+            {(weights.rank + 3u) / 4u, (rows + 3u) / 4u, 1}, {128, 1, 1});
+  graph.add("qwen4_loop_up_proj", {scratch.mid, weights.b, scratch.delta}, params,
+            {(width + 127u) / 128u, (rows + 3u) / 4u, 1}, {128, 1, 1});
+  graph.add("qwen4_loop_entry_finish",
+            {std::move(anchor), std::move(prev), scratch.stats, scratch.delta, weights.normS, weights.gsTanh,
+             weights.gm, std::move(streamsOut)},
+            params, {1, shape.streams, rows}, {kThreads, 1, 1});
+}
+
+void HyperConnection::addLoopCrossPassMixer(metal::CommandGraph &graph, metal::MetalBuffer streamsInOut,
+                                            metal::MetalBuffer src, const LoopMixerWeights &weights,
+                                            const LoopScratch &scratch, HyperShape shape, uint32_t rows) {
+  requireShape(shape);
+  if (!weights.rank || (shape.hidden & 3u) != 0u)
+    throw std::invalid_argument("invalid Qwen4 loop cross-pass mixer shape");
+  const uint32_t width = shape.width();
+  requireBytes(streamsInOut, streamBytes(shape, rows), "loop mixer streams");
+  requireBytes(src, streamBytes(shape, rows), "loop mixer src");
+  requireBytes(weights.norm, uint64_t{width} * sizeof(float), "loop mixer norm");
+  requireBytes(weights.aT, uint64_t{weights.rank} * width * sizeof(uint16_t), "loop mixer aT");
+  requireBytes(weights.b, uint64_t{weights.rank} * width * sizeof(uint16_t), "loop mixer b");
+  requireBytes(weights.onePlusDkappa, uint64_t{width} * sizeof(float), "loop mixer onePlusDkappa");
+  requireBytes(weights.gamma, uint64_t{width} * sizeof(float), "loop mixer gamma");
+  requireBytes(scratch.cat, bfloat16Bytes(rows, width), "loop mixer norm scratch");
+  requireBytes(scratch.mid, uint64_t{rows} * weights.rank * sizeof(float), "loop mixer mid");
+  requireBytes(scratch.delta, streamBytes(shape, rows), "loop mixer delta");
+
+  const Qwen4LoopParams params{rows, shape.hidden, shape.streams, width, weights.rank, weights.flags, 1e-6f, 0.0f};
+  graph.add("qwen4_loop_mixer_norm", {std::move(src), weights.norm, scratch.cat}, params,
+            {1, shape.streams, rows}, {kThreads, 1, 1});
+  graph.add("qwen4_loop_down_proj", {scratch.cat, weights.aT, scratch.mid}, params,
+            {(weights.rank + 3u) / 4u, (rows + 3u) / 4u, 1}, {128, 1, 1});
+  graph.add("qwen4_loop_up_proj", {scratch.mid, weights.b, scratch.delta}, params,
+            {(width + 127u) / 128u, (rows + 3u) / 4u, 1}, {128, 1, 1});
+  graph.add("qwen4_loop_mixer_finish",
+            {std::move(streamsInOut), scratch.delta, weights.onePlusDkappa, weights.gamma}, params,
+            {1, shape.streams, rows}, {kThreads, 1, 1});
+}
+
+void HyperConnection::addLoopCdHidden(metal::CommandGraph &graph, metal::MetalBuffer streamsInOut,
+                                      metal::MetalBuffer ref, float omega, HyperShape shape, uint32_t rows) {
+  requireShape(shape);
+  if (omega == 0.0f) return;
+  requireBytes(streamsInOut, streamBytes(shape, rows), "loop cd streams");
+  requireBytes(ref, streamBytes(shape, rows), "loop cd ref");
+  const Qwen4LoopParams params{rows, shape.hidden, shape.streams, shape.width(), 0, 0, 1e-6f, omega};
+  graph.add("qwen4_loop_cd_hidden", {std::move(streamsInOut), std::move(ref)}, params,
+            {1, shape.streams, rows}, {kThreads, 1, 1});
+}
+
 } // namespace splash::ops

@@ -16,6 +16,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 #include <numeric>
 #include <optional>
@@ -954,6 +956,122 @@ void validateVisionConfig(NSDictionary *vision, const ops::VisionLayout &layout,
     throw std::invalid_argument("vision deepstack layers are unsupported");
 }
 
+// Optional Looped-Qwen4 sidecar adapter (SPLASH_LOOP_ADAPTER=/path/to/mlx/default_t{2,3},
+// optional SPLASH_LOOP_DEPTH=1..num_passes, SPLASH_LOOP_CD_OMEGA=0..1). Configures the
+// looped application count and remaps DFlash2 target_layer_ids to final-pass applications.
+void configureQwen4Loop(Qwen4ExpLayout &layout, DFlashDraftLayout *draft) {
+  const char *env = std::getenv("SPLASH_LOOP_ADAPTER");
+  if (!env || !*env) return;
+  const std::string_view spec(env);
+  if (spec == "0" || spec == "off" || spec == "none") return;
+
+  std::filesystem::path dir(spec);
+  if (dir.filename() == "loop_adapter_mlx.json" || dir.filename() == "loop_adapter_mlx.safetensors")
+    dir = dir.parent_path();
+  const std::filesystem::path manifestPath = dir / "loop_adapter_mlx.json";
+  const std::filesystem::path weightsPath = dir / "loop_adapter_mlx.safetensors";
+  NSDictionary *manifest = readObject(manifestPath, "Qwen4 loop manifest");
+  requireEqual(requireString(manifest, @"format", "loop manifest format"), "mlx_serve_looped_qwen4_exp_v1",
+               "loop adapter", "loop manifest format");
+  requireNumbers(manifest, "loop adapter", "loop manifest",
+                 {{"hc_count", layout.hyperConnections},
+                  {"hidden_size", layout.hiddenSize},
+                  {"coda_lora_layers", 0}});
+  requireEqual(requireString(manifest, @"mixer_source", "loop manifest mixer_source"), "core_exit", "loop adapter",
+               "loop manifest mixer_source");
+  requireEqual(requireString(manifest, @"dtype", "loop manifest dtype"), "bfloat16", "loop adapter",
+               "loop manifest dtype");
+
+  const uint32_t trainedPasses = requireWhole(manifest[@"num_passes"], "loop manifest num_passes");
+  const uint32_t coreStart = requireWhole(manifest[@"core_start"], "loop manifest core_start");
+  const uint32_t coreEnd = requireWhole(manifest[@"core_end"], "loop manifest core_end");
+  if (trainedPasses < 2 || coreStart >= coreEnd || coreEnd > layout.layers ||
+      coreStart % layout.fullAttentionPeriod != 0 || coreEnd % layout.fullAttentionPeriod != 0 ||
+      layout.pleLayer >= coreStart)
+    throw std::invalid_argument("unsupported Qwen4 loop manifest core range or pass count");
+
+  uint32_t effectivePasses = trainedPasses;
+  if (const char *depthEnv = std::getenv("SPLASH_LOOP_DEPTH"); depthEnv && *depthEnv) {
+    char *end = nullptr;
+    const unsigned long parsed = std::strtoul(depthEnv, &end, 10);
+    if (!end || *end != '\0' || parsed < 1 || parsed > trainedPasses)
+      throw std::invalid_argument("SPLASH_LOOP_DEPTH must be between 1 and " + std::to_string(trainedPasses));
+    effectivePasses = static_cast<uint32_t>(parsed);
+  }
+  if (effectivePasses <= 1) return;
+
+  float cdOmega = 0.0F;
+  if (stated(manifest, @"loop_cd_omega"))
+    cdOmega = requireNumber(manifest[@"loop_cd_omega"], "loop manifest loop_cd_omega").floatValue;
+  if (const char *omegaEnv = std::getenv("SPLASH_LOOP_CD_OMEGA"); omegaEnv && *omegaEnv) {
+    char *end = nullptr;
+    const float parsed = std::strtof(omegaEnv, &end);
+    if (!end || *end != '\0' || !std::isfinite(parsed) || parsed < 0.0F || parsed > 1.0F)
+      throw std::invalid_argument("SPLASH_LOOP_CD_OMEGA must be a number in [0, 1]");
+    cdOmega = parsed;
+  }
+
+  const std::string sHatMode = requireString(manifest, @"s_hat_mode", "loop manifest s_hat_mode");
+  bool sHatMulRef = false;
+  if (sHatMode == "mul_ref_rms") sHatMulRef = true;
+  else if (sHatMode != "rms_match")
+    throw std::invalid_argument("unsupported Qwen4 loop s_hat_mode: " + sHatMode);
+  const bool deltaRmsMatch =
+      stated(manifest, @"delta_rms_match") ? requireBoolean(manifest, @"delta_rms_match", "loop manifest delta_rms_match") : false;
+
+  NSArray *mixers = requireArray(manifest, @"mixer_layers", "loop manifest mixer_layers");
+  if (mixers.count > layout.loopMixerLayers.size())
+    throw std::invalid_argument("Qwen4 loop manifest has too many mixer_layers");
+  layout.loopMixerCount = 0;
+  for (id item in mixers) {
+    const uint32_t lid = requireWhole(item, "loop manifest mixer_layers");
+    if (lid < coreStart || lid >= coreEnd)
+      throw std::invalid_argument("Qwen4 loop mixer layer outside core range");
+    layout.loopMixerLayers[layout.loopMixerCount++] = lid;
+  }
+
+  const std::string sha256 = requireString(manifest, @"sha256", "loop manifest sha256");
+  const std::string dirStr = dir.string();
+  if (dirStr.size() >= layout.loopAdapterPath.size())
+    throw std::invalid_argument("SPLASH_LOOP_ADAPTER path exceeds maximum length");
+  if (sha256.size() >= layout.loopAdapterSha256.size())
+    throw std::invalid_argument("Qwen4 loop manifest sha256 exceeds maximum length");
+
+  // Inspect header only to read workspace_entry rank and resident file size.
+  const SafetensorsCheckpoint ckpt(dir);
+  const SourceTensor &entryA = ckpt.require("workspace_entry.entry_a_t");
+  if (entryA.dtype != "BF16" || entryA.shape.size() != 2 || entryA.shape[0] != 2u * layout.streamWidth() ||
+      !entryA.shape[1] || entryA.shape[1] > 1024)
+    throw std::invalid_argument("Qwen4 loop adapter workspace_entry.entry_a_t has unexpected shape or dtype");
+  const uint32_t rank = static_cast<uint32_t>(entryA.shape[1]);
+  std::error_code sizeError;
+  const uint64_t adapterBytes = std::filesystem::file_size(weightsPath, sizeError);
+  if (sizeError || !adapterBytes)
+    throw std::invalid_argument("could not stat " + weightsPath.string());
+
+  const uint32_t coreLen = coreEnd - coreStart;
+  const uint32_t shift = (effectivePasses - 1) * coreLen;
+  layout.weightLayers = layout.layers;
+  layout.loopStart = coreStart;
+  layout.loopEnd = coreEnd;
+  layout.loopPasses = effectivePasses;
+  layout.loopRank = rank;
+  layout.loopFlags =
+      (sHatMulRef ? QWEN4_LOOP_FLAG_MUL_REF_RMS : 0u) | (deltaRmsMatch ? QWEN4_LOOP_FLAG_DELTA_RMS_MATCH : 0u);
+  layout.loopCdOmega = cdOmega;
+  layout.loopAdapterBytes = adapterBytes;
+  layout.loopAdapterPath.fill('\0');
+  std::memcpy(layout.loopAdapterPath.data(), dirStr.data(), dirStr.size());
+  layout.loopAdapterSha256.fill('\0');
+  std::memcpy(layout.loopAdapterSha256.data(), sha256.data(), sha256.size());
+  layout.layers = layout.weightLayers + shift;
+
+  if (draft) {
+    for (uint32_t i = 0; i < draft->targetLayerCount; ++i)
+      if (draft->targetLayers[i] >= coreStart) draft->targetLayers[i] += shift;
+  }
+}
+
 // The descriptor, named name, of an upstream model of the family its text
 // config's model type names, from the source formats its record names, with
 // each config checked: the target's, as those formats require, its vision
@@ -1011,6 +1129,8 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
       layout.experts = ggufRoutedExperts(text, layout);
     if (draft && layout.draftChoosesMaskToken()) layout.maskToken = draftMaskToken(draft, layout);
     if (draft) dflashLayout = readDraftLayout(draft, layout);
+    if constexpr (std::is_same_v<std::decay_t<decltype(layout)>, Qwen4ExpLayout>)
+      configureQwen4Loop(layout, draft ? &dflashLayout : nullptr);
   }, *target);
   // The family's tower, projecting into its text model's width.
   const ops::VisionLayout vision = std::visit(
@@ -1144,6 +1264,10 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
       throw std::invalid_argument("the model's root holds no draft/ for its DFlash2 draft");
     NSDictionary *draft = readObject(root / "draft" / "config.json", "draft config");
     ModelDescriptor result = describeSourceModel(std::move(name), targetFormat, visionFormat, config, draft);
+    if (const auto *q4 = std::get_if<Qwen4ExpLayout>(&result.target); q4 && q4->isLooped()) {
+      sourceIdentity = weightDigest(sourceIdentity + ":loop:" + std::string(q4->loopSha256()) + ":T" +
+                                    std::to_string(q4->loopPasses) + ":cd" + std::to_string(q4->loopCdOmega));
+    }
     result.sourceIdentity = std::move(sourceIdentity);
     if (!result.valid()) throw std::invalid_argument("incompatible target and draft model");
     return result;

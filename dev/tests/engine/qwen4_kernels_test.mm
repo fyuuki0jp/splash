@@ -2251,6 +2251,209 @@ void pleExtentsTest(MetalBackend &backend) {
   check(refused.empty(), "PLE buffers at their extents, and each bf16 norm refused");
 }
 
+// Looped-Qwen4 (Open-Channel v4 pure-recurrence adapter) Metal kernels against
+// exact double-precision CPU reference equations (rms_match + delta_rms_match).
+void qwen4LoopTest(MetalBackend &backend) {
+  std::mt19937 rng(42);
+  const uint32_t hidden = 2048, streams = 4, rank = 128, width = hidden * streams;
+  const ops::HyperShape shape{hidden, streams, 256};
+  const auto fromBf16 = [](uint16_t bits) {
+    uint32_t u = uint32_t{bits} << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+  };
+  const auto toBf16 = [](float v) {
+    uint32_t u = 0;
+    std::memcpy(&u, &v, sizeof(u));
+    const uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return static_cast<uint16_t>(u >> 16);
+  };
+
+  for (const uint32_t rows : {1u, 7u}) {
+    const auto anchor = randoms(rng, rows * width, 2.0f);
+    const auto prev = randoms(rng, rows * width, 2.0f);
+    const auto normS = randoms(rng, width, 0.25f);
+    const auto normA = randoms(rng, width, 0.25f);
+    const auto gsTanh = randoms(rng, width, 0.05f);
+    const auto gm = randoms(rng, width, 0.05f);
+    const auto entryA = bf16s(randoms(rng, rank * (2u * width), 0.05f));
+    const auto entryB = bf16s(randoms(rng, rank * width, 0.05f));
+
+    const auto xInit = randoms(rng, rows * width, 2.0f);
+    const auto mixNorm = randoms(rng, width, 0.25f);
+    const auto mixA = bf16s(randoms(rng, rank * width, 0.05f));
+    const auto mixB = bf16s(randoms(rng, rank * width, 0.05f));
+    auto dk = randoms(rng, width, 0.01f);
+    for (float &v : dk) v += 1.0f;
+    const auto gamma = randoms(rng, width, 0.02f);
+
+    // GPU execution
+    MetalBuffer bAnchor = upload(backend, anchor);
+    MetalBuffer bPrev = upload(backend, prev);
+    MetalBuffer bCopyDst = scratch(backend, rows * width * sizeof(float));
+    MetalBuffer bEntryOut = scratch(backend, rows * width * sizeof(float));
+    MetalBuffer bMixerStreams = upload(backend, xInit);
+    MetalBuffer bCdStreams = upload(backend, xInit);
+    ops::HyperConnection::LoopScratch ls{
+        scratch(backend, rows * 2u * width * sizeof(uint16_t)),
+        scratch(backend, rows * rank * sizeof(float)),
+        scratch(backend, rows * width * sizeof(float)),
+        scratch(backend, rows * streams * 3u * sizeof(float)),
+    };
+    ops::HyperConnection::LoopEntryWeights ew{
+        upload(backend, normS), upload(backend, normA), upload(backend, entryA), upload(backend, entryB),
+        upload(backend, gsTanh), upload(backend, gm),   rank,                    QWEN4_LOOP_FLAG_DELTA_RMS_MATCH,
+    };
+    ops::HyperConnection::LoopMixerWeights mw{
+        upload(backend, mixNorm), upload(backend, mixA), upload(backend, mixB),
+        upload(backend, dk),      upload(backend, gamma), rank,
+        QWEN4_LOOP_FLAG_DELTA_RMS_MATCH,
+    };
+
+    CommandGraph graph;
+    ops::HyperConnection::addLoopCopy(graph, bAnchor, bCopyDst, shape, rows);
+    ops::HyperConnection::addLoopWorkspaceEntry(graph, bAnchor, bPrev, bEntryOut, ew, ls, shape, rows);
+    ops::HyperConnection::addLoopCrossPassMixer(graph, bMixerStreams, bPrev, mw, ls, shape, rows);
+    ops::HyperConnection::addLoopCdHidden(graph, bCdStreams, bPrev, 0.15f, shape, rows);
+    run(backend, graph);
+
+    // 1. Copy exact check
+    const auto gotCopy = download<float>(bCopyDst, rows * width);
+    check(gotCopy == anchor, "qwen4 loop copy exact (" + std::to_string(rows) + " rows)");
+
+    // 2. WorkspaceEntry CPU reference
+    const double eps = 1e-6;
+    std::vector<float> refEntry(rows * width, 0.0f);
+    for (uint32_t r = 0; r < rows; ++r) {
+      std::vector<float> cat(2u * width, 0.0f);
+      std::array<double, 4> rmsS{}, rmsA{}, sScale{};
+      for (uint32_t h = 0; h < streams; ++h) {
+        double ssS = 0.0, ssA = 0.0;
+        const size_t base = (size_t(r) * streams + h) * hidden;
+        for (uint32_t d = 0; d < hidden; ++d) {
+          ssS += double(prev[base + d]) * prev[base + d];
+          ssA += double(anchor[base + d]) * anchor[base + d];
+        }
+        rmsS[h] = std::sqrt(ssS / hidden + eps);
+        rmsA[h] = std::sqrt(ssA / hidden + eps);
+        double ssNs = 0.0;
+        for (uint32_t d = 0; d < hidden; ++d) {
+          const double ns = (prev[base + d] / rmsS[h]) * (1.0 + normS[h * hidden + d]);
+          const double na = (anchor[base + d] / rmsA[h]) * (1.0 + normA[h * hidden + d]);
+          ssNs += ns * ns;
+          cat[h * hidden + d] = fromBf16(toBf16(float(ns)));
+          cat[(streams + h) * hidden + d] = fromBf16(toBf16(float(na)));
+        }
+        sScale[h] = rmsA[h] / std::sqrt(ssNs / hidden + eps);
+      }
+      std::vector<double> mid(rank, 0.0);
+      for (uint32_t rk = 0; rk < rank; ++rk) {
+        double acc = 0.0;
+        for (uint32_t k = 0; k < 2u * width; ++k)
+          acc += double(cat[k]) * fromBf16(entryA[size_t(rk) * 2u * width + k]);
+        mid[rk] = acc;
+      }
+      for (uint32_t h = 0; h < streams; ++h) {
+        std::vector<double> delta(hidden, 0.0);
+        double ssD = 0.0;
+        for (uint32_t d = 0; d < hidden; ++d) {
+          double acc = 0.0;
+          const uint32_t col = h * hidden + d;
+          for (uint32_t rk = 0; rk < rank; ++rk) acc += mid[rk] * fromBf16(entryB[size_t(rk) * width + col]);
+          delta[d] = acc;
+          ssD += acc * acc;
+        }
+        const double dScale = ssD > 0.0 ? rmsA[h] / std::sqrt(ssD / hidden + eps) : 0.0;
+        const size_t base = (size_t(r) * streams + h) * hidden;
+        for (uint32_t d = 0; d < hidden; ++d) {
+          const uint32_t wi = h * hidden + d;
+          const double ns = (prev[base + d] / rmsS[h]) * (1.0 + normS[wi]);
+          const double sHat = ns * sScale[h];
+          const double mixed = anchor[base + d] + gsTanh[wi] * (sHat - anchor[base + d]);
+          refEntry[base + d] = float(mixed + gm[wi] * (delta[d] * dScale));
+        }
+      }
+    }
+    const auto gotEntry = download<float>(bEntryOut, rows * width);
+    float maxEntryDiff = 0.0f;
+    for (size_t i = 0; i < refEntry.size(); ++i)
+      maxEntryDiff = std::max(maxEntryDiff, std::fabs(gotEntry[i] - refEntry[i]));
+    check(maxEntryDiff < 2e-4f, "qwen4 loop workspace entry (" + std::to_string(rows) +
+                                    " rows, max diff " + std::to_string(maxEntryDiff) + ")");
+
+    // 3. CrossPassMixer CPU reference
+    std::vector<float> refMix(rows * width, 0.0f);
+    for (uint32_t r = 0; r < rows; ++r) {
+      std::vector<float> u(width, 0.0f);
+      for (uint32_t h = 0; h < streams; ++h) {
+        const size_t base = (size_t(r) * streams + h) * hidden;
+        double ss = 0.0;
+        for (uint32_t d = 0; d < hidden; ++d) ss += double(prev[base + d]) * prev[base + d];
+        const double rms = std::sqrt(ss / hidden + eps);
+        for (uint32_t d = 0; d < hidden; ++d)
+          u[h * hidden + d] = fromBf16(toBf16(float((prev[base + d] / rms) * (1.0 + mixNorm[h * hidden + d]))));
+      }
+      std::vector<double> mid(rank, 0.0);
+      for (uint32_t rk = 0; rk < rank; ++rk) {
+        double acc = 0.0;
+        for (uint32_t k = 0; k < width; ++k) acc += double(u[k]) * fromBf16(mixA[size_t(rk) * width + k]);
+        mid[rk] = acc;
+      }
+      for (uint32_t h = 0; h < streams; ++h) {
+        const size_t base = (size_t(r) * streams + h) * hidden;
+        std::vector<double> delta(hidden, 0.0);
+        double ssX = 0.0, ssD = 0.0;
+        for (uint32_t d = 0; d < hidden; ++d) {
+          double acc = 0.0;
+          const uint32_t col = h * hidden + d;
+          for (uint32_t rk = 0; rk < rank; ++rk) acc += mid[rk] * fromBf16(mixB[size_t(rk) * width + col]);
+          delta[d] = acc;
+          ssD += acc * acc;
+          ssX += double(xInit[base + d]) * xInit[base + d];
+        }
+        const double rmsX = std::sqrt(ssX / hidden + eps);
+        const double dScale = ssD > 0.0 ? rmsX / std::sqrt(ssD / hidden + eps) : 0.0;
+        for (uint32_t d = 0; d < hidden; ++d) {
+          const uint32_t wi = h * hidden + d;
+          refMix[base + d] = float(dk[wi] * xInit[base + d] + gamma[wi] * (delta[d] * dScale));
+        }
+      }
+    }
+    const auto gotMix = download<float>(bMixerStreams, rows * width);
+    float maxMixDiff = 0.0f;
+    for (size_t i = 0; i < refMix.size(); ++i)
+      maxMixDiff = std::max(maxMixDiff, std::fabs(gotMix[i] - refMix[i]));
+    check(maxMixDiff < 1e-4f, "qwen4 loop cross-pass mixer (" + std::to_string(rows) +
+                                  " rows, max diff " + std::to_string(maxMixDiff) + ")");
+
+    // 4. LoopCD-Hidden CPU reference
+    const auto gotCd = download<float>(bCdStreams, rows * width);
+    float maxCdDiff = 0.0f;
+    for (uint32_t r = 0; r < rows; ++r) {
+      for (uint32_t h = 0; h < streams; ++h) {
+        const size_t base = (size_t(r) * streams + h) * hidden;
+        double ssF = 0.0, ssH = 0.0;
+        for (uint32_t d = 0; d < hidden; ++d) {
+          const double f = xInit[base + d];
+          const double hv = f + 0.15 * (f - prev[base + d]);
+          ssF += f * f;
+          ssH += hv * hv;
+        }
+        const double ratio = std::sqrt(ssF / hidden + eps) / std::sqrt(ssH / hidden + eps);
+        for (uint32_t d = 0; d < hidden; ++d) {
+          const double f = xInit[base + d];
+          const float ref = float((f + 0.15 * (f - prev[base + d])) * ratio);
+          maxCdDiff = std::max(maxCdDiff, std::fabs(gotCd[base + d] - ref));
+        }
+      }
+    }
+    check(maxCdDiff < 1e-5f, "qwen4 loop cd hidden (" + std::to_string(rows) +
+                                 " rows, max diff " + std::to_string(maxCdDiff) + ")");
+  }
+}
+
 } // namespace
 
 int main(int argc, const char *argv[]) {
@@ -2326,6 +2529,7 @@ int main(int argc, const char *argv[]) {
         qsaRollbackTest(backend);
         qsaSelectRefusesNarrowScratch(backend);
         streamMeanTest(backend);
+        qwen4LoopTest(backend);
         pleHashTest(backend);
         pleHashPackedLanes(backend);
         pleHashTreeRows(backend);

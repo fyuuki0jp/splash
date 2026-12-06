@@ -63,11 +63,23 @@ struct Qwen4Scratch final {
   metal::MetalBuffer qsaListCounts;
   metal::MetalBuffer qsaBlockKeys;
   metal::MetalBuffer qsaRowMasks;
+  metal::MetalBuffer loopAnchor;
+  metal::MetalBuffer loopPrev;
+  metal::MetalBuffer loopCdRef;
+  metal::MetalBuffer loopCat;
+  metal::MetalBuffer loopMid;
+  metal::MetalBuffer loopDelta;
+  metal::MetalBuffer loopStats;
   uint32_t scoreRows = 0;
   uint32_t scoreStride = 0;
   uint32_t maskWords = 0;
   uint32_t listStride = 0;
   uint32_t keyLayerRows = 0;
+};
+
+struct Qwen4LoopScratchConfig final {
+  uint32_t rank = 0;
+  bool cdRef = false;
 };
 
 // The PLE rows of `tokens` from `position` on into `out`, each row's heads'
@@ -102,7 +114,8 @@ public:
   // The scratch of a target whose streamed table's rows are `tableRowBytes`
   // each (zero: the table loads).
   [[nodiscard]] static QwenTargetScratchBytes scratchBytes(const QwenTargetGeometry &geometry, uint64_t tableRowBytes,
-                                                           uint32_t prefillChunks);
+                                                           uint32_t prefillChunks,
+                                                           Qwen4LoopScratchConfig loop = {});
   // What the constructor allocated, scratchBytes' of its geometry.
   [[nodiscard]] QwenTargetScratchBytes allocatedBytes() const noexcept;
 
