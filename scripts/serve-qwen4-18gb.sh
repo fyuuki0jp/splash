@@ -30,6 +30,11 @@ set -euo pipefail
 #   RESIDENT_KV=4K                           Resident KV allowance ahead of experts (default: 4K -> ~72K resident via spill pool)
 #   PLE_MEMORY=32M                           PLE row cache size (default: 32M = ~305K rows)
 #   PORT=8000                                HTTP port
+#   DEFAULT_REASONING_EFFORT=high            Default reasoning_effort (off/low/high/xhigh)
+#   SAMPLING_TEMP=0.6                        Default temperature (tuned for 4-bit coding + thinking)
+#   SAMPLING_TOP_P=0.95                      Default top_p
+#   SAMPLING_TOP_K=20                        Default top_k
+#   SAMPLING_PP=1.0                          Default presence_penalty (prevents </think> closure loops without cutting reasoning)
 #   SYSTEM_PROMPT_FILE=...                   Override Japanese system prompt file
 #   NO_JA_PROMPT=1                           Disable default Japanese system prompt
 
@@ -43,6 +48,11 @@ PREFILL_CHUNKS="${PREFILL_CHUNKS:-1}"
 RESIDENT_KV="${RESIDENT_KV:-4K}"
 PLE_MEMORY="${PLE_MEMORY:-32M}"
 PORT="${PORT:-8000}"
+DEFAULT_REASONING_EFFORT="${DEFAULT_REASONING_EFFORT:-high}"
+SAMPLING_TEMP="${SAMPLING_TEMP:-0.6}"
+SAMPLING_TOP_P="${SAMPLING_TOP_P:-0.95}"
+SAMPLING_TOP_K="${SAMPLING_TOP_K:-20}"
+SAMPLING_PP="${SAMPLING_PP:-1.0}"
 SYSTEM_PROMPT_FILE="${SYSTEM_PROMPT_FILE:-${REPO_ROOT}/presets/qwen4-ja-coding-system.txt}"
 USE_ZH_BAN="${USE_ZH_BAN:-auto}"
 DEFAULT_ZH_BAN_DIR="${HOME}/.cache/splash-patched/Qwen4-35B-A3B-4bit-zh-ban"
@@ -81,6 +91,11 @@ ARGS=(
   --persistent-cache
   --idle-release off
   --verify-rows auto
+  --default-reasoning-effort "${DEFAULT_REASONING_EFFORT}"
+  --sampling-default "temperature=${SAMPLING_TEMP}"
+  --sampling-default "top_p=${SAMPLING_TOP_P}"
+  --sampling-default "top_k=${SAMPLING_TOP_K}"
+  --sampling-default "presence_penalty=${SAMPLING_PP}"
 )
 
 if [[ -n "${MODEL_DIR:-}" ]]; then

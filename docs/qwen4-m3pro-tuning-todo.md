@@ -41,6 +41,9 @@
    - 先読みも 4 ピース（512 KiB 連続）に統合されたことで decode 時の先読みヒット率が `10.8% → 19.5%` へ向上、ホストステップ `work_ms` 平均が `1.30 ms → 0.89 ms/load` へ短縮。
    - 生成コマンド: `.venv/bin/python scripts/build-expert-pack.py`（約 51 秒、出力 `~/.cache/splash-patched/Qwen4-35B-A3B-4bit-experts.spack`、先頭エキスパートのビット完全一致検証および `sampleFnv64` 照合付き）。
    - `scripts/serve-qwen4-18gb.sh` はパックファイルが存在すれば自動で `SPLASH_EXPERT_PACK` を設定（`USE_EXPERT_PACK=0` または `SPLASH_EXPERT_PACK=0` で無効化可）。
+9. **Unharnessed × Docker 6 タスク評価 & サンプリング最適化**: `eval/unharnessed/` + `scripts/serve-qwen4-18gb.sh` + `presets/qwen4-ja-coding-system.txt`
+   - 隔離 Docker (`linux/arm64`, Colima 2 GiB) 上の Unharnessed (`ipython` 1 ツール REPL) で 6 タスク実践コーディング評価スイートを構築・実測（実エージェント稼働時 **30.1〜33.5 tok/s**、75K コンテキスト実 KV スピル時 **36.2 tok/s**、簡体字混入 **0/596**、`phys_footprint` **9.3〜9.6 GB**）。
+   - 6 プリセット比較の結果、思考予算による強制切断 (`--thinking-token-budget`) を使わず、`--default-reasoning-effort high` + `temperature=0.6, top_p=0.95, top_k=20, presence_penalty=1.0` を既定化（`frequency_penalty` は DFlash2 ドラフトとの分布乖離で `tok/cycle` が半減するため非推奨）。また `presets/qwen4-ja-coding-system.txt` に `<think>` 内へのコード全文下書き抑止ルールを追記。
 
 ---
 
