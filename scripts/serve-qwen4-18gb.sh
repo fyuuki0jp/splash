@@ -34,10 +34,14 @@ set -euo pipefail
 #   PLE_MEMORY=32M                           PLE row cache size (default: 32M = ~305K rows)
 #   PORT=8000                                HTTP port
 #   DEFAULT_REASONING_EFFORT=high            Default reasoning_effort (off/low/high/xhigh)
-#   SAMPLING_TEMP=0.6                        Default temperature (tuned for 4-bit coding + thinking)
+#   SAMPLING_TEMP=0.75                       Default temperature (thinking phase when POST_THINK_SAMPLING is active)
 #   SAMPLING_TOP_P=0.95                      Default top_p
 #   SAMPLING_TOP_K=20                        Default top_k
-#   SAMPLING_PP=1.0                          Default presence_penalty (prevents </think> closure loops without cutting reasoning)
+#   SAMPLING_MIN_P=0.0                       Default min_p
+#   SAMPLING_PP=1.0                          Default presence_penalty (thinking phase only; cleared after </think>)
+#   SAMPLING_RP=1.0                          Default repetition_penalty (try SAMPLING_TEMP=0.6 SAMPLING_PP=0.0 SAMPLING_RP=1.05 POST_THINK_SAMPLING="temperature=0.3,presence_penalty=0.0,repetition_penalty=1.0" for fast-coding RP preset)
+#   POST_THINK_SAMPLING=temperature=0.4,presence_penalty=0.0,repetition_penalty=1.0
+#                                            Post-</think> sampling overrides (forwarded to SPLASH_POST_THINK_SAMPLING; set "off" to disable)
 #   SYSTEM_PROMPT_FILE=...                   Override Japanese system prompt file
 #   NO_JA_PROMPT=1                           Disable default Japanese system prompt
 
@@ -52,10 +56,13 @@ RESIDENT_KV="${RESIDENT_KV:-4K}"
 PLE_MEMORY="${PLE_MEMORY:-32M}"
 PORT="${PORT:-8000}"
 DEFAULT_REASONING_EFFORT="${DEFAULT_REASONING_EFFORT:-high}"
-SAMPLING_TEMP="${SAMPLING_TEMP:-0.6}"
+SAMPLING_TEMP="${SAMPLING_TEMP:-0.75}"
 SAMPLING_TOP_P="${SAMPLING_TOP_P:-0.95}"
 SAMPLING_TOP_K="${SAMPLING_TOP_K:-20}"
+SAMPLING_MIN_P="${SAMPLING_MIN_P:-0.0}"
 SAMPLING_PP="${SAMPLING_PP:-1.0}"
+SAMPLING_RP="${SAMPLING_RP:-1.0}"
+POST_THINK_SAMPLING="${POST_THINK_SAMPLING:-temperature=0.4,presence_penalty=0.0,repetition_penalty=1.0}"
 SYSTEM_PROMPT_FILE="${SYSTEM_PROMPT_FILE:-${REPO_ROOT}/presets/qwen4-ja-coding-system.txt}"
 USE_ZH_BAN="${USE_ZH_BAN:-auto}"
 DEFAULT_ZH_BAN_DIR="${HOME}/.cache/splash-patched/Qwen4-35B-A3B-4bit-zh-ban"
@@ -92,6 +99,9 @@ fi
 if [[ -n "${LOOP_CD_OMEGA:-}" && -z "${SPLASH_LOOP_CD_OMEGA+x}" ]]; then
   export SPLASH_LOOP_CD_OMEGA="${LOOP_CD_OMEGA}"
 fi
+if [[ -n "${POST_THINK_SAMPLING:-}" && -z "${SPLASH_POST_THINK_SAMPLING+x}" ]]; then
+  export SPLASH_POST_THINK_SAMPLING="${POST_THINK_SAMPLING}"
+fi
 
 ARGS=(
   serve
@@ -111,12 +121,19 @@ ARGS=(
   --persistent-cache
   --idle-release off
   --verify-rows auto
-  --default-reasoning-effort "${DEFAULT_REASONING_EFFORT}"
   --sampling-default "temperature=${SAMPLING_TEMP}"
   --sampling-default "top_p=${SAMPLING_TOP_P}"
   --sampling-default "top_k=${SAMPLING_TOP_K}"
+  --sampling-default "min_p=${SAMPLING_MIN_P}"
   --sampling-default "presence_penalty=${SAMPLING_PP}"
+  --sampling-default "repetition_penalty=${SAMPLING_RP}"
 )
+
+if [[ -n "${REASONING_EFFORT:-}" ]]; then
+  ARGS+=(--reasoning-effort "${REASONING_EFFORT}")
+else
+  ARGS+=(--default-reasoning-effort "${DEFAULT_REASONING_EFFORT}")
+fi
 
 if [[ -n "${MODEL_DIR:-}" ]]; then
   ARGS+=(--model-dir "${MODEL_DIR}")

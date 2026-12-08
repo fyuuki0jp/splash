@@ -52,6 +52,12 @@
       - **`T=2` (56 層・`LOOP_ADAPTER=t2`, 1.40× 深度)**: `3,110` スロット (30%), `phys_footprint` **8.61 GB**, 純デコード **32.4 tok/s** (最大 **35.3**), DFlash2 **3.98 tok/cyc**（1.4× の層数で速度低下は -20% のみ・30 tok/s 超を維持、非再帰 25K-node Tarjan SCC をゼロ CoT 一発 PASS）
       - **`T=3` (72 層・`LOOP_ADAPTER=t3`, 1.80× 深度)**: `2,898` スロット (28%), `phys_footprint` **8.37 GB**, 純デコード **25.6 tok/s** (最大 **28.4**), DFlash2 **3.80 tok/cyc**（同じく非再帰 25K-node Tarjan SCC をゼロ CoT 一発 PASS）
     - 起動例: `LOOP_ADAPTER=t2 bash scripts/serve-qwen4-18gb.sh` / `LOOP_ADAPTER=t3 bash scripts/serve-qwen4-18gb.sh`（既定は `off` で最大速度優先、`SPLASH_LOOP_ADAPTER=/path/to/dir`, `LOOP_DEPTH=`, `LOOP_CD_OMEGA=` も対応）。
+11. **フェーズ分離サンプリング（`<think>` vs `</think>` 後）のネイティブ実装と最適化**: `runtime/model/Runtime.cpp` + `scripts/serve-qwen4-18gb.sh` + `eval/unharnessed/{entrypoint.sh,run_eval.py}`
+    - `runtime/engine` の行数増ゼロ（`35249 / 35249`）で `SPLASH_POST_THINK_SAMPLING`（ランチャー env: `POST_THINK_SAMPLING`）を実装。プロンプト末尾の未閉じ `<think>` (`248068`) を検出し、`</think>` (`248069`) のコミットと同時に DFlash2 ドラフト提案・ターゲット検証・ペナルティ適用を一括切替（出力側でペナルティ OFF 時は GPU ペナルティカーネル自体をスキップ、`temperature=0.0` は厳密に greedy 維持）。
+    - Unharnessed 評価ハーネスの既定を `max_tokens=65536` / `thinking=high` へ引き上げ（`len_stop=0` 解消）したうえで、ベースライン含む全 8 構成（P1〜P7）を M3 Pro 10 GB 枠で比較検証：
+      - **既定採用（P6: Think `T=0.75, pp=1.0, rp=1.0` → Output `T=0.4, pp=0.0, rp=1.0`）**: 全 6 タスクで隠しチェック **33/34（97.1%、全 6 問のコードテスト 100% 通過）**、`t3_spec_impl_dag` を過去最速 **294.7 秒** で STRICT PASS (10/10)、完了タスク平均 **35.3 tok/s**（`2.93 tok/cyc`、コード生成ターン最大 `4.5 tok/cyc`）、日本語監査 **`zh_leak=0/877, kr=0`**、`phys_footprint` ≤9.76 GB。
+      - **高速反復コーディング別案（P5: Think `T=0.6, pp=0.0, rp=1.05` → Output `T=0.3, pp=0.0, rp=1.0`）**: Thinking 限定 `repetition_penalty=1.05` により **4/6 STRICT PASS**（`t1` 97s, `t5` 147s, `t2` 648s, `t6` 659s）、隠しチェック **32/34（94.1%）**、ピーク **39.1 tok/s（`6.2 tok/cyc`）**、`zh_leak=0/1,029, kr=0`（ただし `rp` はプロンプト側にも作用するため `T>=0.75` との併用や反復プロンプトでは長考に注意）。
+      - X 投稿再現（`P1: T=0.9, pp=0 → T=0.6, pp=0`）はマルチターンコーディング＋DFlash2 下では `T=0.9` が受理率低下（`2.09〜2.34 tok/cyc`）と長考膨張を招いたが、温度をコーディング最適域（`0.6〜0.75 → 0.3〜0.4`）へ調整＋出力ペナルティ完全 OFF にすることで精度・速度・日本語品質のすべてが単相ベースラインを上回った。
 
 ---
 

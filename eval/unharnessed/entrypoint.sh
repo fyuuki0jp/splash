@@ -4,7 +4,7 @@ set -euo pipefail
 SPLASH_BASE_URL="${SPLASH_BASE_URL:-http://host.docker.internal:8000/v1}"
 SPLASH_MODEL_ID="${SPLASH_MODEL_ID:-mlx-community/Qwen4-35B-A3B-4bit}"
 SPLASH_CONTEXT_WINDOW="${SPLASH_CONTEXT_WINDOW:-204800}"
-SPLASH_MAX_TOKENS="${SPLASH_MAX_TOKENS:-16384}"
+SPLASH_MAX_TOKENS="${SPLASH_MAX_TOKENS:-65536}"
 
 mkdir -p /root/.unharnessed
 

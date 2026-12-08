@@ -37,6 +37,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <iomanip>
@@ -365,9 +366,12 @@ struct Runtime::Impl {
     // last pass (BatchPlan::passes).
     std::vector<uint64_t> unreadableBlocks;
     uint32_t promptTokens = 0;
+    uint32_t initialPromptTokens = 0;
     uint32_t maxNewTokens = 0;
     uint32_t generatedTokens = 0;
     SamplingParameters sampling;
+    bool postThinkPhase = false;
+    std::optional<SamplingParameters> postThinkSampling;
     ConstraintMode constraint = ConstraintMode::None;
     // RequestFlag bits.
     uint32_t flags = 0;
@@ -730,6 +734,152 @@ struct Runtime::Impl {
   VisionArenaPool visionPool{*this};
   EmbeddingsPool embeddingsPool{*this};
   std::vector<ElasticPool *> pools;
+  // Optional phase-split sampling configured via SPLASH_POST_THINK_SAMPLING:
+  // overrides sampling parameters once </think> is emitted (or immediately when
+  // the prompt does not open a <think> block), leaving greedy requests untouched.
+  struct PostThinkConfig final {
+    bool enabled = false;
+    uint32_t thinkStartId = 0;
+    uint32_t thinkEndId = 0;
+    std::optional<float> temperature;
+    std::optional<float> topP;
+    std::optional<uint32_t> topK;
+    std::optional<float> minP;
+    std::optional<float> presencePenalty;
+    std::optional<float> frequencyPenalty;
+    std::optional<float> repetitionPenalty;
+
+    [[nodiscard]] SamplingParameters apply(SamplingParameters base) const noexcept {
+      if (temperature) base.temperature = *temperature;
+      if (topP) base.topP = *topP;
+      if (topK) base.topK = *topK;
+      if (minP) base.minP = *minP;
+      if (presencePenalty) base.presencePenalty = *presencePenalty;
+      if (frequencyPenalty) base.frequencyPenalty = *frequencyPenalty;
+      if (repetitionPenalty) base.repetitionPenalty = *repetitionPenalty;
+      return base;
+    }
+  };
+  PostThinkConfig postThink;
+
+  static PostThinkConfig loadPostThinkConfig(uint32_t vocabularySize) {
+    PostThinkConfig cfg;
+    const char *raw = std::getenv("SPLASH_POST_THINK_SAMPLING");
+    if (!raw || !*raw)
+      return cfg;
+    std::string_view spec(raw);
+    auto trim = [](std::string_view s) {
+      while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+      while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.remove_suffix(1);
+      return s;
+    };
+    spec = trim(spec);
+    if (spec.empty() || spec == "0" || spec == "off" || spec == "false")
+      return cfg;
+    // Default Qwen4 special token IDs (<think>=248068, </think>=248069).
+    if (vocabularySize == 248320U) {
+      cfg.thinkStartId = 248068U;
+      cfg.thinkEndId = 248069U;
+    }
+    auto parseFloat = [](std::string_view key, std::string_view val) -> float {
+      std::string copy(val);
+      char *end = nullptr;
+      const float parsed = std::strtof(copy.c_str(), &end);
+      if (end == copy.c_str() || *end != '\0' || !std::isfinite(parsed)) {
+        throw std::invalid_argument("invalid SPLASH_POST_THINK_SAMPLING float for " +
+                                    std::string(key) + ": " + copy);
+      }
+      return parsed;
+    };
+    auto parseUint = [](std::string_view key, std::string_view val) -> uint32_t {
+      std::string copy(val);
+      char *end = nullptr;
+      const unsigned long parsed = std::strtoul(copy.c_str(), &end, 10);
+      if (copy.empty() || copy.front() == '-' || end == copy.c_str() || *end != '\0' ||
+          parsed > std::numeric_limits<uint32_t>::max()) {
+        throw std::invalid_argument("invalid SPLASH_POST_THINK_SAMPLING uint for " +
+                                    std::string(key) + ": " + copy);
+      }
+      return static_cast<uint32_t>(parsed);
+    };
+    bool hasOverride = false;
+    while (!spec.empty()) {
+      const size_t comma = spec.find(',');
+      const std::string_view item = trim(comma == std::string_view::npos ? spec : spec.substr(0, comma));
+      spec = comma == std::string_view::npos ? std::string_view{} : spec.substr(comma + 1);
+      if (item.empty())
+        continue;
+      const size_t eq = item.find('=');
+      if (eq == std::string_view::npos) {
+        throw std::invalid_argument("SPLASH_POST_THINK_SAMPLING entry missing '=': " + std::string(item));
+      }
+      const std::string_view key = trim(item.substr(0, eq));
+      const std::string_view val = trim(item.substr(eq + 1));
+      if (key == "temperature" || key == "temp") {
+        cfg.temperature = parseFloat(key, val);
+        hasOverride = true;
+      } else if (key == "top_p") {
+        cfg.topP = parseFloat(key, val);
+        hasOverride = true;
+      } else if (key == "top_k") {
+        cfg.topK = parseUint(key, val);
+        hasOverride = true;
+      } else if (key == "min_p") {
+        cfg.minP = parseFloat(key, val);
+        hasOverride = true;
+      } else if (key == "presence_penalty" || key == "pp") {
+        cfg.presencePenalty = parseFloat(key, val);
+        hasOverride = true;
+      } else if (key == "frequency_penalty" || key == "fp") {
+        cfg.frequencyPenalty = parseFloat(key, val);
+        hasOverride = true;
+      } else if (key == "repetition_penalty" || key == "rp") {
+        cfg.repetitionPenalty = parseFloat(key, val);
+        hasOverride = true;
+      } else if (key == "think_start_id") {
+        cfg.thinkStartId = parseUint(key, val);
+      } else if (key == "think_end_id") {
+        cfg.thinkEndId = parseUint(key, val);
+      } else {
+        throw std::invalid_argument("unknown SPLASH_POST_THINK_SAMPLING key: " + std::string(key));
+      }
+    }
+    if (!hasOverride)
+      return cfg;
+    if (cfg.thinkStartId >= vocabularySize || cfg.thinkEndId >= vocabularySize ||
+        cfg.thinkStartId == cfg.thinkEndId) {
+      throw std::invalid_argument(
+          "SPLASH_POST_THINK_SAMPLING requires valid distinct think_start_id and think_end_id");
+    }
+    const SamplingParameters probe = cfg.apply(SamplingParameters{});
+    if (const auto err = probe.validationError()) {
+      throw std::invalid_argument("invalid SPLASH_POST_THINK_SAMPLING parameters: " + std::string(*err));
+    }
+    cfg.enabled = true;
+    std::ostringstream desc;
+    desc << "Post-think sampling active (think=" << cfg.thinkStartId << "->" << cfg.thinkEndId << "):";
+    if (cfg.temperature) desc << " temp=" << *cfg.temperature;
+    if (cfg.topP) desc << " top_p=" << *cfg.topP;
+    if (cfg.topK) desc << " top_k=" << *cfg.topK;
+    if (cfg.minP) desc << " min_p=" << *cfg.minP;
+    if (cfg.presencePenalty) desc << " pp=" << *cfg.presencePenalty;
+    if (cfg.frequencyPenalty) desc << " fp=" << *cfg.frequencyPenalty;
+    if (cfg.repetitionPenalty) desc << " rp=" << *cfg.repetitionPenalty;
+    logLine(desc.str());
+    return cfg;
+  }
+
+  [[nodiscard]] bool promptOpensThinking(std::span<const uint32_t> prompt) const noexcept {
+    const size_t window = std::min<size_t>(prompt.size(), 8);
+    for (size_t i = 0; i < window; ++i) {
+      const uint32_t tok = prompt[prompt.size() - 1 - i];
+      if (tok == postThink.thinkEndId)
+        return false;
+      if (tok == postThink.thinkStartId)
+        return true;
+    }
+    return false;
+  }
   // The step every decode cycle takes in place of the cycles' choice, each
   // of its rows verified, which such cycles do not teach: the start's decode
   // warmups' and measured steps' (Runtime::warmupDecodeBatch), or those a
@@ -879,6 +1029,7 @@ struct Runtime::Impl {
       pools.push_back(&visionPool);
       pools.push_back(&embeddingsPool);
     }
+    postThink = loadPostThinkConfig(geometry.target.vocabularySize);
     preparePolicyPipelines();
   }
 
@@ -1539,9 +1690,15 @@ struct Runtime::Impl {
                       std::numeric_limits<uint32_t>::max());
   }
 
+  static const SamplingParameters &effectiveSampling(const Request &entry) noexcept {
+    return (entry.postThinkPhase && entry.postThinkSampling)
+               ? *entry.postThinkSampling
+               : entry.sampling;
+  }
+
   static ops::SamplingPenalties samplingPenalties(const Request &entry) noexcept {
-    return {entry.sampling.repetitionPenalty, entry.sampling.presencePenalty,
-            entry.sampling.frequencyPenalty};
+    const SamplingParameters &s = effectiveSampling(entry);
+    return {s.repetitionPenalty, s.presencePenalty, s.frequencyPenalty};
   }
 
   // A constrained request's grammar admits the end of its thinking only where
@@ -1569,10 +1726,11 @@ struct Runtime::Impl {
           std::span(budget.end).subspan(entry.thinking->endSelected),
           budget.alsoEnds, thinkingEndWaits(entry)};
     }
-    return {entry.sampling.topK, entry.sampling.temperature,
-            entry.sampling.topP, entry.constraint == ConstraintMode::TokenMask,
+    const SamplingParameters &s = effectiveSampling(entry);
+    return {s.topK, s.temperature, s.topP,
+            entry.constraint == ConstraintMode::TokenMask,
             (entry.flags & RequestIgnoreEndOfSequence) != 0,
-            samplingPenalties(entry), entry.sampling.minP, cutoff};
+            samplingPenalties(entry), s.minP, cutoff};
   }
 
   ops::SamplingBuffers samplingBuffers(uint32_t lanes) const {
@@ -1631,6 +1789,26 @@ struct Runtime::Impl {
     const ops::SamplingPenalties penalties = samplingPenalties(entry);
     if (!penalties.active())
       return;
+    if (entry.postThinkPhase && entry.postThinkSampling && entry.generatedTokens > 0 &&
+        entry.generatedTokens < history.size()) {
+      const auto prompt = history.first(history.size() - entry.generatedTokens);
+      const auto generated = history.subspan(prompt.size());
+      std::span<const uint32_t> postTokens = generated;
+      for (size_t i = generated.size(); i-- > 0;) {
+        if (generated[i] == postThink.thinkEndId) {
+          postTokens = generated.subspan(i + 1);
+          break;
+        }
+      }
+      const std::span<uint32_t> words = penaltyWords(entry.stateLane);
+      ops::Sampling::rebuildPenaltyWords(words, prompt, 0, std::nullopt,
+                                         penalties.repetition != 1.0F);
+      if (!postTokens.empty())
+        ops::Sampling::countPenaltyTokens(words, postTokens);
+      if (entry.pendingToken)
+        ops::Sampling::countPenaltyTokens(words, {&*entry.pendingToken, 1});
+      return;
+    }
     ops::Sampling::rebuildPenaltyWords(penaltyWords(entry.stateLane), history,
                                        entry.generatedTokens,
                                        entry.pendingToken,
@@ -1648,8 +1826,30 @@ struct Runtime::Impl {
   void commitSelected(Request &entry, std::span<const uint32_t> tokens) {
     if (tokens.empty())
       throw std::logic_error("no selected token to commit");
-    if (samplingPenalties(entry).active())
+    std::optional<size_t> thinkEndIndex;
+    if (!entry.postThinkPhase && entry.postThinkSampling) {
+      for (size_t i = 0; i < tokens.size(); ++i) {
+        if (tokens[i] == postThink.thinkEndId) {
+          thinkEndIndex = i;
+          break;
+        }
+      }
+    }
+    if (thinkEndIndex) {
+      entry.postThinkPhase = true;
+      const ops::SamplingPenalties nextPenalties = samplingPenalties(entry);
+      if (nextPenalties.active()) {
+        const auto prompt = std::span(entry.tokens).first(entry.initialPromptTokens);
+        const std::span<uint32_t> words = penaltyWords(entry.stateLane);
+        ops::Sampling::rebuildPenaltyWords(words, prompt, 0, std::nullopt,
+                                           nextPenalties.repetition != 1.0F);
+        const auto afterThink = tokens.subspan(*thinkEndIndex + 1);
+        if (!afterThink.empty())
+          ops::Sampling::countPenaltyTokens(words, afterThink);
+      }
+    } else if (samplingPenalties(entry).active()) {
       ops::Sampling::countPenaltyTokens(penaltyWords(entry.stateLane), tokens);
+    }
     for (const uint32_t token : tokens) {
       if (!entry.thinking)
         break;
@@ -3767,9 +3967,14 @@ StateAdmission Runtime::beginAt(const ModelRequest &request, uint32_t stateLane)
   Impl::Request entry;
   entry.id = request.id;
   entry.promptTokens = static_cast<uint32_t>(request.prompt.size());
+  entry.initialPromptTokens = entry.promptTokens;
   entry.tokens.assign(request.prompt.begin(), request.prompt.end());
   entry.maxNewTokens = request.maxNewTokens;
   entry.sampling = request.sampling;
+  if (impl_->postThink.enabled && request.sampling.temperature > 0.0F) {
+    entry.postThinkSampling = impl_->postThink.apply(request.sampling);
+    entry.postThinkPhase = !impl_->promptOpensThinking(request.prompt);
+  }
   entry.constraint = request.constraint;
   entry.flags = request.flags;
   if (request.thinkingBudget)

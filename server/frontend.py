@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import secrets
 import threading
 from contextlib import contextmanager
@@ -677,6 +678,12 @@ class Frontend:
         preserve_thinking = body.get("preserve_thinking")
         if preserve_thinking is not None and not isinstance(preserve_thinking, bool):
             raise APIError(400, "preserve_thinking must be a boolean")
+        if preserve_thinking is None:
+            env_pt = os.environ.get("SPLASH_PRESERVE_THINKING", "").strip().lower()
+            if env_pt in ("0", "false", "no", "off"):
+                preserve_thinking = False
+            elif env_pt in ("1", "true", "yes", "on"):
+                preserve_thinking = True
         template_kwargs = body.get("chat_template_kwargs")
         if template_kwargs is None:
             template_kwargs = {}

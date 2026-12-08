@@ -324,11 +324,11 @@ def run_task(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--port", type=int, default=8014, help="Host Splash server port")
+    parser.add_argument("--port", type=int, default=8000, help="Host Splash server port")
     parser.add_argument("--image", default="splash-unharnessed-eval:latest", help="Docker image name")
     parser.add_argument("--model", default="mlx-community/Qwen4-35B-A3B-4bit", help="Splash model ID")
-    parser.add_argument("--thinking", default="medium", help="Unharnessed --thinking level (default: medium)")
-    parser.add_argument("--max-tokens", type=int, default=16384, help="Model maxTokens per turn in models.json")
+    parser.add_argument("--thinking", default="high", help="Unharnessed --thinking level (low, high, xhigh; default: high)")
+    parser.add_argument("--max-tokens", type=int, default=65536, help="Model maxTokens per turn in models.json (default: 65536)")
     parser.add_argument("--no-timeout", action="store_true", help="Disable per-task wall-clock timeout")
     parser.add_argument("--timeout-s", type=int, default=None, help="Override per-task wall-clock timeout (seconds)")
     parser.add_argument("--only", default="", help="Comma-separated task IDs to run (default: all)")
@@ -383,8 +383,9 @@ def main() -> None:
         print(
             f"  Result: {status_str} ({res['verify']['checks_passed']}/{res['verify']['checks_total']}) "
             f"| wall={res['wall_s']}s | turns={u['turns']} tools={u['tool_calls']} (err={u['tool_errors']}) "
-            f"| max_out={u['max_turn_output']} len_stop={u['length_stops']} "
+            f"| out={u['output_tokens']} max_out={u['max_turn_output']} len_stop={u['length_stops']} "
             f"| decode={s['decode_tps']} tok/s ({s['tokens_per_cycle']} tok/cyc) "
+            f"| prefill={s['prefill_tps']} tok/s ({s['prefill_wall_s']}s) "
             f"| cache_hit={u['cache_hit_pct']}% | phys={s['phys_footprint_gb']} GB "
             f"| zh_leak={ja['non_jis_han_count']}/{ja['han_total']} kr={ja['hangul_count']}",
             flush=True,
@@ -397,6 +398,8 @@ def main() -> None:
         "timestamp": ts,
         "model": args.model,
         "thinking": args.thinking,
+        "server_reasoning_effort": st.get("reasoning_effort"),
+        "max_tokens": args.max_tokens,
         "image": args.image,
         "passed": passed_total,
         "total": len(results),
