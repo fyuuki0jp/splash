@@ -1035,6 +1035,15 @@ public:
   // after the row's path, the rows ascending and each row's tokens in order.
   [[nodiscard]] virtual std::optional<std::string>
   provideMask(uint64_t requestId, std::span<const uint32_t> words, std::span<const uint32_t> forced) = 0;
+  // Optional pre-admission prompt transformation (e.g. PHOTON hierarchical compression)
+  // that binds any continuous latent state to `requestId` before physical context checks.
+  virtual void prepareSubmittedPrompt(uint64_t requestId, std::vector<uint32_t> &prompt, uint32_t maxNewTokens,
+                                      uint32_t maxContext) {
+    static_cast<void>(requestId);
+    static_cast<void>(prompt);
+    static_cast<void>(maxNewTokens);
+    static_cast<void>(maxContext);
+  }
   virtual void end(uint64_t requestId) = 0;
 };
 

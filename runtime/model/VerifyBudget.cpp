@@ -109,7 +109,7 @@ std::vector<VerifyBudget::Label> VerifyBudget::treeLabels(std::span<const uint32
       place[row] = at + 1;
     if (const float probability = scores[2 * row], cap = caps[row];
         probability >= 0.0F && probability <= 1.0F && cap >= 0.0F && cap <= 1.0F)
-      labels.push_back({at, static_cast<float>(logit(probability)), accepted, cap});
+      labels.push_back({at % kPositions, static_cast<float>(logit(probability)), accepted, cap});
   }
   return labels;
 }

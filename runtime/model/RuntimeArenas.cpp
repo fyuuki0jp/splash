@@ -297,6 +297,11 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
   put(DecodeTensor::DraftTreeSizes, sizeof(uint32_t));
   put(DecodeTensor::ChainTokens, bytesFor<uint32_t>(SPLASH_TREE_CHAIN_TOKENS));
   put(DecodeTensor::ChainRates, bytesFor<float>(uint64_t{SPLASH_TREE_CHAIN_TOKENS} * SPLASH_TREE_AGREEMENTS));
+  const auto align256 = [](uint64_t b) noexcept { return (b + 255ULL) & ~255ULL; };
+  const uint64_t chainRingSlice =
+      align256(uint64_t{kDraftProposalTokens} * geometry.draft.kvHeads * 2 * geometry.draft.attentionHeadDimension * 2);
+  const uint64_t chainBridgeLane = align256(uint64_t{kDecodeRows} * 2 * geometry.draft.hiddenSize * 2);
+  put(DecodeTensor::DraftChainScratch, 256ULL + geometry.draft.layers * chainRingSlice + chainBridgeLane);
   put(DecodeTensor::PageTable,
       bytesFor<SplashKvPage>(uint64_t{kMaximumPageTableEntries} * geometry.target.kvLayout.blockPages()));
   if (geometry.target.kvLayout.indexDimension)
@@ -335,7 +340,8 @@ uint32_t draftStepLanes(const RuntimeGeometry &geometry, const ops::ExecutionPla
   for (const auto &[output, input] : {std::pair{d.dynamicSize, d.hiddenSize}, {d.qkvSize, d.hiddenSize},
                                       {d.hiddenSize, d.attentionSize}, {d.intermediateSize, d.hiddenSize},
                                       {d.hiddenSize, d.intermediateSize}, {d.selectorRank, d.hiddenSize},
-                                      {d.hiddenSize, d.targetHiddenSize()}, {d.contextKvSize(), d.hiddenSize}})
+                                      {d.hiddenSize, d.targetHiddenSize()}, {d.hiddenSize, 2 * d.hiddenSize},
+                                      {d.contextKvSize(), d.hiddenSize}})
     storage = std::max(storage, operators.draftLinear().storageRows(rows, draftShape(output, input)));
   // The target's vocabulary head and the draft's view of its subset's rows,
   // as the target's weights give them (QwenTargetGeometry::finish).
@@ -374,7 +380,9 @@ ops::LinearScratchSize DecodeArena::linearScratchSize(
   for (const auto &p : geometry.target.decodeProjections)
     result.include(operators.decodeLinear().scratchSize(p, geometry.target.stepRows()));
   for (const ops::ProjectionShape shape :
-       {ops::ProjectionShape{d.hiddenSize, d.targetHiddenSize()}, {d.contextKvSize(), d.hiddenSize}})
+       {ops::ProjectionShape{d.hiddenSize, d.targetHiddenSize()},
+        {d.hiddenSize, 2 * d.hiddenSize},
+        {d.contextKvSize(), d.hiddenSize}})
     result.include(operators.draftDecodeLinear().scratchSize(shape, geometry.target.stepRows()));
   // The draft's own block, kDraftRows a lane.
   for (const ops::ProjectionShape shape : {ops::ProjectionShape{d.dynamicSize, d.hiddenSize},

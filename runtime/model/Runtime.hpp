@@ -1,6 +1,7 @@
 #pragma once
 
 #include "model/ModelFactory.hpp"
+#include "model/PhotonContextManager.hpp"
 #include "model/VerifyBudget.hpp"
 
 #include <cstdint>
@@ -33,6 +34,12 @@ public:
   // Direct native-oracle entry point. Production admission uses
   // begin() and installs its cache-aware plan explicitly.
   void beginColdRequest(const ModelRequest &request, uint32_t stateLane);
+  [[nodiscard]] std::optional<PhotonCompressedPrompt>
+  compressLogicalPrompt(std::span<const uint32_t> logicalTokens);
+  void attachPhotonPrompt(uint64_t requestId,
+                          std::shared_ptr<const PhotonCompressedPrompt> compressed);
+  void prepareSubmittedPrompt(uint64_t requestId, std::vector<uint32_t> &prompt,
+                              uint32_t maxNewTokens, uint32_t maxContext) override;
   [[nodiscard]] StateAdmission
   begin(const ModelRequest &request) override;
   void suspend(uint64_t requestId) override;

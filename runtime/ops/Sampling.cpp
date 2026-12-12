@@ -356,4 +356,37 @@ void Sampling::addAcceptance(metal::CommandGraph &graph, AcceptanceBuffers buffe
             params, {lanes, 1, 1}, {1, 1, 1});
 }
 
+void Sampling::addAcceptanceAdaptive(metal::CommandGraph &graph, AcceptanceBuffers buffers,
+                                     const metal::MetalBuffer &logits, const StepRows &step,
+                                     std::span<const uint32_t> maximumRetained, const StopTokens &stopTokens,
+                                     uint32_t adaptiveMask, float maxLogitGap) const {
+  requireStepRows(step);
+  if (maximumRetained.size() != step.lanes)
+    throw std::invalid_argument("invalid adaptive DFlash acceptance batch");
+  const uint32_t lanes = step.lanes;
+  AcceptAdaptiveBatchParams params{};
+  std::ranges::copy(stopTokens.ids, params.stop_tokens);
+  params.vocabulary = vocabulary_;
+  params.adaptive_mask = adaptiveMask;
+  params.max_logit_gap = maxLogitGap;
+  for (uint32_t lane = 0; lane < lanes; ++lane) {
+    if (!maximumRetained[lane] || maximumRetained[lane] > step.laneCap)
+      throw std::invalid_argument("invalid DFlash retention limit");
+    params.remaining[lane] = maximumRetained[lane];
+  }
+  const uint64_t end = step.rows;
+  requireBytes(buffers.inputTokens, end * sizeof(uint32_t), "verify input token");
+  requireBytes(buffers.treeRows, end * sizeof(TreeRow), "verify tree row");
+  requireBytes(logits, end * vocabulary_ * sizeof(float), "adaptive acceptance logits");
+  requireBytes(buffers.outputTokens, end * sizeof(uint32_t), "target token");
+  requireBytes(buffers.retainedCounts, lanes * sizeof(uint32_t), "retained count");
+  requireBytes(buffers.acceptedCounts, lanes * sizeof(uint32_t), "accepted count");
+  requireBytes(buffers.retainedRows, lanes * sizeof(uint32_t), "retained rows");
+  requireBytes(buffers.laneRows, lanes * sizeof(LaneRows), "lane rows");
+  graph.add("decode_accept_tree_adaptive",
+            {buffers.inputTokens, buffers.treeRows, logits, buffers.outputTokens, buffers.retainedCounts,
+             buffers.acceptedCounts, buffers.retainedRows, buffers.laneRows},
+            params, {lanes, 1, 1}, {1, 1, 1});
+}
+
 } // namespace splash::ops

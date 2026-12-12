@@ -2,6 +2,7 @@
 #include "Checked.hpp"
 #include "DraftCheckpoint.hpp"
 #include "metal/abi/DraftAttention.h"
+#include "metal/abi/DraftChain.h"
 #include "ops/Embedding.hpp"
 
 #include <algorithm>
@@ -148,6 +149,7 @@ DFlashDraft::DFlashDraft(const DFlashDraftWeights &weights,
                          ops::LogitFinishValues finish, ops::StopTokens stopTokens)
     : weights_(weights), backend_(backend), operators_(operators),
       selector_(finish.tokens, stopTokens), head_(head), subset_(subset), finish_(finish),
+      stopTokens_(stopTokens),
       subsetHead_(subsetRows(backend, head, subset)),
       contextKvProjections_(contextKvRows(backend, weights)) {
   if (head.outputSize != weights.layout.vocabularySize)
@@ -193,6 +195,111 @@ void DFlashDraft::addSelection(metal::CommandGraph &graph, const ops::DraftSelec
   selector_.add(graph, buffers, {weights_.predecessorCodebook, weights_.successorCodebook}, step.vocabulary,
                 head(step.vocabulary).outputSize, step.lanes,
                 operators_.draftSelectorShards(static_cast<uint32_t>(step.lanes.size())), finish_.softcap);
+}
+
+void DFlashDraft::addChainedStep(metal::CommandGraph &graph, const DFlashDecodeBuffers &buffers,
+                                 const ops::DraftSelectorBuffers &selection,
+                                 const metal::MetalBuffer &draftInputTokens,
+                                 const metal::MetalBuffer &contextProjected,
+                                 const metal::MetalBuffer &contextHidden, const metal::MetalBuffer &contextKv,
+                                 const metal::MetalBuffer &chainScratch, const DFlashDraftStep &step,
+                                 uint32_t activeMask, float minLeafEstimate,
+                                 const DraftEmbedFn &embedTokens) const {
+  const uint32_t lanes = static_cast<uint32_t>(step.cacheLengths.size());
+  if (!lanes || lanes > ExecutionLimits::maximumBatchWidth || step.lanes.size() != lanes)
+    throw std::invalid_argument("invalid chained draft batch");
+  const DFlashDraftLayout &layout = weights_.layout;
+  const uint32_t chainRows = lanes * SPLASH_DRAFT_CHAIN_TOKENS;
+  const auto align256 = [](uint64_t b) noexcept { return (b + 255ULL) & ~255ULL; };
+  const uint64_t ringSliceBytes = align256(uint64_t{SPLASH_DRAFT_CHAIN_TOKENS} * layout.kvHeads * 2 *
+                                           layout.attentionHeadDimension * kBFloat16Bytes);
+  const ops::Linear &linear = operators_.draftDecodeLinear();
+  uint32_t bridgeRows = chainRows;
+  if (weights_.chainedContextProjection)
+    bridgeRows = std::max(bridgeRows, linear.plan(*weights_.chainedContextProjection, chainRows).storageRows());
+  const uint64_t bridgeBytes =
+      align256(uint64_t{bridgeRows} * (weights_.chainedContextProjection ? 2ULL : 1ULL) * layout.hiddenSize *
+               kBFloat16Bytes);
+  const uint64_t bridgeMaxBytes =
+      align256(std::max<uint64_t>(bridgeRows, uint64_t{lanes} * ExecutionLimits::targetVerifyRows) * 2 *
+               layout.hiddenSize * kBFloat16Bytes);
+  const metal::MetalBuffer chainState = backend_.view(chainScratch, 0, 256);
+  const metal::MetalBuffer bridgeBuf = backend_.view(chainScratch, 256, bridgeBytes);
+  const uint64_t ringBaseOffset = 256ULL + bridgeMaxBytes;
+
+  selector_.addChainPrepare(graph, selection, draftInputTokens, chainState, lanes, activeMask, minLeafEstimate);
+
+  embedTokens(graph, draftInputTokens, contextProjected, lanes * ExecutionLimits::draftQueryRows);
+
+  const metal::MetalBuffer &step1Hidden = buffers.hidden[layout.layers & 1];
+  ops::DraftSelector::addChainBridge(graph, contextProjected, step1Hidden, buffers.hidden[0], bridgeBuf, lanes,
+                                     layout.hiddenSize, weights_.chainedContextProjection.has_value());
+  if (weights_.maskEmbedding) {
+    addMaskRows(graph, buffers.hidden[0], lanes);
+  } else {
+    ops::DraftSelector::addChainRestoreMaskTokens(graph, chainState, draftInputTokens, lanes);
+    embedTokens(graph, draftInputTokens, buffers.hidden[0], lanes * ExecutionLimits::draftQueryRows);
+  }
+
+  if (weights_.chainedContextProjection) {
+    linear.addProjection(graph, bridgeBuf, *weights_.chainedContextProjection, contextProjected, chainRows,
+                         buffers.linearScratch);
+    ops::Normalization::addRms(graph, contextProjected, weights_.hiddenNorm, contextHidden, layout.hiddenSize,
+                               chainRows);
+  } else {
+    ops::Normalization::addRms(graph, bridgeBuf, weights_.hiddenNorm, contextHidden, layout.hiddenSize, chainRows);
+  }
+
+  const uint64_t ropeRowBytes = uint64_t{layout.attentionHeadDimension / 2} * sizeof(float);
+  const uint64_t kvRowBytes = uint64_t{layout.contextKvSize()} * kBFloat16Bytes;
+  for (uint32_t layer = 0; layer < layout.layers; ++layer) {
+    for (uint32_t lane = 0; lane < lanes; ++lane) {
+      const metal::MetalBuffer backupSlice = backend_.view(
+          chainScratch, ringBaseOffset + (uint64_t{layer} * lanes + lane) * ringSliceBytes, ringSliceBytes);
+      ops::DraftSelector::addChainRingCopy(graph, buffers.persistentKeys[layer][lane],
+                                           buffers.persistentValues[layer][lane], backupSlice, layout.kvHeads,
+                                           layout.attentionHeadDimension, step.cacheLengths[lane], true);
+    }
+    linear.addProjection(graph, contextHidden, contextKvProjections_[layer], contextKv, chainRows,
+                         buffers.linearScratch);
+    for (uint32_t lane = 0; lane < lanes; ++lane) {
+      const uint64_t kvOff = uint64_t{lane} * SPLASH_DRAFT_CHAIN_TOKENS * kvRowBytes;
+      const uint64_t ropeOff = uint64_t{lane} * ExecutionLimits::targetVerifyRows * ropeRowBytes;
+      ops::DraftAttention::addContextPrefill(
+          graph, backend_.view(contextKv, kvOff, SPLASH_DRAFT_CHAIN_TOKENS * kvRowBytes),
+          weights_.layers[layer].keyNorm,
+          backend_.view(buffers.ropeCos, ropeOff, SPLASH_DRAFT_CHAIN_TOKENS * ropeRowBytes),
+          backend_.view(buffers.ropeSin, ropeOff, SPLASH_DRAFT_CHAIN_TOKENS * ropeRowBytes),
+          buffers.persistentKeys[layer][lane], buffers.persistentValues[layer][lane], SPLASH_DRAFT_CHAIN_TOKENS,
+          step.cacheLengths[lane], layout.attentionShape());
+    }
+  }
+
+  std::array<uint32_t, ExecutionLimits::maximumBatchWidth> cacheLengths2{};
+  for (uint32_t lane = 0; lane < lanes; ++lane)
+    cacheLengths2[lane] = step.cacheLengths[lane] + SPLASH_DRAFT_CHAIN_TOKENS;
+  const DFlashDraftStep step2{std::span(cacheLengths2).first(lanes), step.lanes, step.vocabulary};
+  DFlashDecodeBuffers buffers2 = buffers;
+  const uint64_t shiftBytes = uint64_t{SPLASH_DRAFT_CHAIN_TOKENS} * ropeRowBytes;
+  buffers2.ropeCos = backend_.view(buffers.ropeCos, shiftBytes, buffers.ropeCos.sizeBytes() - shiftBytes);
+  buffers2.ropeSin = backend_.view(buffers.ropeSin, shiftBytes, buffers.ropeSin.sizeBytes() - shiftBytes);
+  addDecode(graph, std::move(buffers2), step2);
+
+  const uint32_t shards = operators_.draftSelectorShards(lanes);
+  selector_.addTop16(graph, selection.logits, selection.partialIds, selection.partialValues, step.vocabulary,
+                     head(step.vocabulary).outputSize, lanes, shards);
+  selector_.addChainExtend(graph, selection, {weights_.predecessorCodebook, weights_.successorCodebook}, chainState,
+                           step.lanes, shards, finish_.softcap);
+
+  for (uint32_t layer = 0; layer < layout.layers; ++layer) {
+    for (uint32_t lane = 0; lane < lanes; ++lane) {
+      const metal::MetalBuffer backupSlice = backend_.view(
+          chainScratch, ringBaseOffset + (uint64_t{layer} * lanes + lane) * ringSliceBytes, ringSliceBytes);
+      ops::DraftSelector::addChainRingCopy(graph, buffers.persistentKeys[layer][lane],
+                                           buffers.persistentValues[layer][lane], backupSlice, layout.kvHeads,
+                                           layout.attentionHeadDimension, step.cacheLengths[lane], false);
+    }
+  }
 }
 
 void DFlashDraft::addContextPrefill(
@@ -501,6 +608,9 @@ DFlashDraftWeights loadDFlashDraftWeights(metal::MetalBackend &backend,
         file.section(codebookBytes, "successor-codebook");
     if (files.hasMaskEmbedding())
       result.maskEmbedding = file.section(uint64_t{layout.hiddenSize} * kBFloat16Bytes, "mask-embedding");
+    if (files.hasChainedContext())
+      result.chainedContextProjection =
+          readBlockProjection(file, layout.hiddenSize, 2 * layout.hiddenSize, "chained-context");
     file.finish();
     result.files.push_back(file.record());
   }

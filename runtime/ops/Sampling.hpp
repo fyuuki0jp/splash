@@ -214,6 +214,9 @@ public:
   // AcceptBatchParams).
   void addAcceptance(metal::CommandGraph &graph, AcceptanceBuffers buffers, const StepRows &step,
                      std::span<const uint32_t> maximumRetained, const StopTokens &stopTokens) const;
+  void addAcceptanceAdaptive(metal::CommandGraph &graph, AcceptanceBuffers buffers, const metal::MetalBuffer &logits,
+                             const StepRows &step, std::span<const uint32_t> maximumRetained,
+                             const StopTokens &stopTokens, uint32_t adaptiveMask, float maxLogitGap) const;
 
 private:
   // The rows a selection takes from each lane (metal/abi/Sampling.h

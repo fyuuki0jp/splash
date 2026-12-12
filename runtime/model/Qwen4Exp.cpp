@@ -126,6 +126,52 @@ metal::MetalBuffer readLoopBf16Direct(metal::MetalBackend &backend, const Safete
   return buf;
 }
 
+metal::MetalBuffer readPhotonBf16(metal::MetalBackend &backend, const SafetensorsCheckpoint &ckpt,
+                                  const std::string &name, const std::vector<uint64_t> &shape,
+                                  std::string_view label) {
+  const SourceTensor &t = ckpt.require(name);
+  if (t.dtype != "BF16" || t.shape != shape)
+    throw WeightStoreError("PHOTON adapter tensor shape/dtype mismatch: " + name);
+  metal::MetalBuffer buf = backend.allocateBuffer(t.bytes, metal::BufferStorage::Shared, label);
+  t.read(0, std::span(static_cast<uint8_t *>(buf.contents()), t.bytes));
+  return buf;
+}
+
+Qwen4PhotonWeights loadQwen4PhotonWeights(metal::MetalBackend &backend, const Qwen4ExpLayout &layout) {
+  const std::filesystem::path dir(layout.photonAdapterDir());
+  const SafetensorsCheckpoint ckpt(dir);
+  const uint64_t H = layout.hiddenSize;
+  const uint64_t R = layout.photonRank;
+  const uint64_t K = layout.photonRecallDim;
+  const uint64_t P = layout.photonPrefixLatents;
+
+  Qwen4PhotonWeights out;
+  out.hiddenSize = layout.hiddenSize;
+  out.rank = layout.photonRank;
+  out.recallDim = layout.photonRecallDim;
+  out.l1ChunkTokens = layout.photonL1ChunkTokens;
+  out.l2ChunkLatents = layout.photonL2ChunkLatents;
+  out.prefixLatents = layout.photonPrefixLatents;
+  out.pleEosToken = layout.pleEosToken;
+
+  out.l1.salience = readPhotonBf16(backend, ckpt, "l1_salience.weight", {H}, "photon-l1-salience");
+  out.l1.norm = readPhotonBf16(backend, ckpt, "l1_norm.weight", {H}, "photon-l1-norm");
+  out.l1.down = readPhotonBf16(backend, ckpt, "l1_down.weight", {R, H}, "photon-l1-down");
+  out.l1.up = readPhotonBf16(backend, ckpt, "l1_up.weight", {H, R}, "photon-l1-up");
+  out.l1.recallProj = readPhotonBf16(backend, ckpt, "recall_proj.weight", {K, H}, "photon-recall-proj");
+
+  out.l2.salience = readPhotonBf16(backend, ckpt, "l2_salience.weight", {H}, "photon-l2-salience");
+  out.l2.norm = readPhotonBf16(backend, ckpt, "l2_norm.weight", {H}, "photon-l2-norm");
+  out.l2.down = readPhotonBf16(backend, ckpt, "l2_down.weight", {R, H}, "photon-l2-down");
+  out.l2.up = readPhotonBf16(backend, ckpt, "l2_up.weight", {H, R}, "photon-l2-up");
+
+  out.conditioner.norm = readPhotonBf16(backend, ckpt, "cond_norm.weight", {H}, "photon-cond-norm");
+  out.conditioner.down = readPhotonBf16(backend, ckpt, "cond_down.weight", {R, H}, "photon-cond-down");
+  out.conditioner.up = readPhotonBf16(backend, ckpt, "cond_up.weight", {P * H, R}, "photon-cond-up");
+  out.conditioner.outNorm = readPhotonBf16(backend, ckpt, "cond_out_norm.weight", {H}, "photon-cond-out-norm");
+  return out;
+}
+
 Qwen4LoopWeights loadQwen4LoopWeights(metal::MetalBackend &backend, const Qwen4ExpLayout &layout) {
   const std::filesystem::path dir(layout.loopAdapterDir());
   const SafetensorsCheckpoint ckpt(dir);
@@ -414,6 +460,24 @@ Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend, Qwen4ExpLayout
                        "Qwen4 loop adapter active: T=%u core=[%u,%u) apps=%u (GDN=%u QSA=%u) mixers=%u rank=%u cd=%.2f\n",
                        layout.loopPasses, layout.loopStart, layout.loopEnd, layout.layers, layout.gdnLayerCount(),
                        layout.attentionLayerCount(), layout.loopMixerCount, layout.loopRank, layout.loopCdOmega);
+        }
+        if (layout.hasPhoton()) {
+          result.photon = loadQwen4PhotonWeights(backend, layout);
+          result.files.push_back(WeightFileRecord{
+              .relativePath = "photon_adapter_mlx.safetensors",
+              .magic = "PHOTON1",
+              .layer = layout.photonL1ChunkTokens,
+              .type = layout.photonRank,
+              .declaredBytes = layout.photonAdapterBytes,
+              .contentIdentity = std::string(layout.photonSha256()),
+              .formats = "C1=" + std::to_string(layout.photonL1ChunkTokens) + ",C2=" +
+                         std::to_string(layout.photonL2ChunkLatents) + ",R=" + std::to_string(layout.photonRank),
+          });
+          std::fprintf(stderr,
+                       "Qwen4 PHOTON adapter active: C1=%u C2=%u rank=%u recall=%u prefix=%u (%llu KiB)\n",
+                       layout.photonL1ChunkTokens, layout.photonL2ChunkLatents, layout.photonRank,
+                       layout.photonRecallDim, layout.photonPrefixLatents,
+                       static_cast<unsigned long long>(layout.photonAdapterBytes >> 10));
         }
         return result;
       });

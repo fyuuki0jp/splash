@@ -2133,3 +2133,72 @@ kernel void decode_accept_tree(
   retained[batch] = kept;
   retained_rows[batch] = nodes[path[kept - 1]].ancestors;
 }
+
+kernel void decode_accept_tree_adaptive(
+    device const uint *input_tokens [[buffer(0)]],
+    device const SplashTreeRow *tree [[buffer(1)]],
+    device const float *logits [[buffer(2)]],
+    device uint *tokens [[buffer(3)]],
+    device uint *retained [[buffer(4)]],
+    device uint *accepted_count [[buffer(5)]],
+    device uint *retained_rows [[buffer(6)]],
+    device const SplashLaneRows *lane_rows [[buffer(7)]],
+    constant AcceptAdaptiveBatchParams &params [[buffer(8)]],
+    uint batch [[threadgroup_position_in_grid]]) {
+  const uint first = lane_rows[batch].first, rows = lane_rows[batch].rows;
+  device const uint *inputs = input_tokens + first;
+  device const SplashTreeRow *nodes = tree + first;
+  device uint *selected = tokens + first;
+  const bool allow_adaptive =
+      ((params.adaptive_mask & (1u << batch)) != 0u) && (params.max_logit_gap > 0.0f);
+  uint path[SPLASH_TARGET_VERIFY_ROWS];
+  path[0] = 0;
+  uint accepted = 0;
+  for (uint row = 0;;) {
+    const uint token = selected[row];
+    uint next = 0;
+    for (uint child = row + 1; child < rows && !next; ++child)
+      next = nodes[child].parent == row && inputs[child] == token ? child : 0;
+    if (!next && allow_adaptive && token < params.vocabulary &&
+        !stop_token(params.stop_tokens, token)) {
+      device const float *row_logits =
+          logits + ulong(first + row) * params.vocabulary;
+      const float ref_logit = row_logits[token];
+      if (isfinite(ref_logit)) {
+        uint best_child = 0;
+        float best_child_logit = -INFINITY;
+        for (uint child = row + 1; child < rows; ++child) {
+          if (nodes[child].parent != row)
+            continue;
+          const uint ctok = inputs[child];
+          if (ctok >= params.vocabulary || stop_token(params.stop_tokens, ctok))
+            continue;
+          const float clogit = row_logits[ctok];
+          if (clogit > best_child_logit) {
+            best_child_logit = clogit;
+            best_child = child;
+          }
+        }
+        if (best_child != 0 && isfinite(best_child_logit) &&
+            (ref_logit - best_child_logit) <= params.max_logit_gap) {
+          selected[row] = inputs[best_child];
+          next = best_child;
+        }
+      }
+    }
+    if (!next)
+      break;
+    path[++accepted] = next;
+    row = next;
+  }
+  uint kept = min(accepted + 1, params.remaining[batch]);
+  for (uint i = 0; i < kept; ++i) {
+    const uint token = selected[path[i]];
+    selected[i] = token;
+    if (stop_token(params.stop_tokens, token))
+      kept = i + 1;
+  }
+  accepted_count[batch] = min(accepted, kept);
+  retained[batch] = kept;
+  retained_rows[batch] = nodes[path[kept - 1]].ancestors;
+}

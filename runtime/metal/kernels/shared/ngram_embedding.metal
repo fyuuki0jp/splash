@@ -85,6 +85,81 @@ kernel void ngram_embedding_gate(device const bfloat *key [[buffer(0)]],
   }
 }
 
+// Neutral PLE gate variant for chunks holding continuous PHOTON latent rows:
+// rows marked in `latent_mask` (bit `row & 31` of `latent_mask[row >> 5]`) emit
+// exact zero gated & convolution inputs so continuous latent streams incur zero
+// lexical n-gram noise; non-latent rows run the standard PLE gate identically.
+kernel void ngram_embedding_gate_masked(device const bfloat *key [[buffer(0)]],
+                                        device const bfloat *value [[buffer(1)]],
+                                        device const float *streams [[buffer(2)]],
+                                        device const float *key_norm [[buffer(3)]],
+                                        device const float *query_norm [[buffer(4)]],
+                                        device const float *convolution_norm [[buffer(5)]],
+                                        device const uint *latent_mask [[buffer(6)]],
+                                        device float *gated [[buffer(7)]],
+                                        device bfloat *convolution_input [[buffer(8)]],
+                                        constant NgramEmbeddingParams &p [[buffer(9)]],
+                                        uint row [[threadgroup_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]],
+                                        uint lane [[thread_index_in_simdgroup]],
+                                        uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float scratch[kSimdgroups * kStreams];
+  if (row >= p.rows) return;
+  const uint width = p.streams * p.hidden;
+  device float *g = gated + ulong(row) * width;
+  device bfloat *out = convolution_input + ulong(row) * width;
+  if ((latent_mask[row >> 5u] & (1u << (row & 31u))) != 0u) {
+    for (uint c = tid; c < width; c += kRowThreads) {
+      g[c] = 0.0f;
+      out[c] = bfloat(0.0f);
+    }
+    return;
+  }
+  device const bfloat *k = key + ulong(row) * width;
+  device const float *x = streams + ulong(row) * width;
+  device const bfloat *v = value + ulong(row) * p.hidden;
+  float key_sums[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f}, query_sums[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
+  for (uint s = 0; s < p.streams; ++s)
+    for (uint d = tid; d < p.hidden; d += kRowThreads) {
+      const float kv = float(k[s * p.hidden + d]), qv = x[s * p.hidden + d];
+      key_sums[s] += kv * kv;
+      query_sums[s] += qv * qv;
+    }
+  reduce_streams(key_sums, p.streams, scratch, lane, sg);
+  reduce_streams(query_sums, p.streams, scratch, lane, sg);
+  float dots[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
+  for (uint s = 0; s < p.streams; ++s) {
+    const float ks = rsqrt(key_sums[s] / p.hidden + kRmsEpsilon);
+    const float qs = rsqrt(query_sums[s] / p.hidden + kRmsEpsilon);
+    for (uint d = tid; d < p.hidden; d += kRowThreads) {
+      const uint c = s * p.hidden + d;
+      dots[s] += (float(k[c]) * ks * key_norm[c]) * (x[c] * qs * query_norm[c]);
+    }
+  }
+  reduce_streams(dots, p.streams, scratch, lane, sg);
+  float gate[kStreams];
+  for (uint s = 0; s < p.streams; ++s) {
+    const float score = dots[s] / sqrt(float(p.hidden));
+    gate[s] = splash_sigmoid(sign(score) * sqrt(max(abs(score), kNgramScoreFloor)));
+  }
+  float value_sum = 0.0f;
+  for (uint d = tid; d < p.hidden; d += kRowThreads) {
+    const float vv = float(v[d]);
+    value_sum += vv * vv;
+  }
+  float value_sums[kStreams] = {value_sum, 0.0f, 0.0f, 0.0f};
+  reduce_streams(value_sums, 1, scratch, lane, sg);
+  for (uint s = 0; s < p.streams; ++s) {
+    const float cs = rsqrt(gate[s] * gate[s] * value_sums[0] / p.hidden + kRmsEpsilon);
+    for (uint d = tid; d < p.hidden; d += kRowThreads) {
+      const uint c = s * p.hidden + d;
+      const float gv = float(v[d]) * gate[s];
+      g[c] = gv;
+      out[c] = bfloat(gv * cs * convolution_norm[c]);
+    }
+  }
+}
+
 // The depthwise convolution over each of a command's sequences' rows (a
 // prompt chunk's sequences, or a verify step's lanes), threadgroup (row,
 // channel group, sequence) of sequence s's rows its entry of the command's
@@ -139,6 +214,57 @@ kernel void ngram_embedding_conv(device const bfloat *input [[buffer(0)]],
   } else if (p.write_history && row - rows.rows < uint(history)) {
     // Rows past the sequence's write its history: row rows + j holds row
     // rows - history + j.
+    const int j = int(row - rows.rows);
+    device bfloat *history_out = SPLASH_LANE_BINDING(s, history_out0, history_out1, history_out2, history_out3, history_out4, history_out5, history_out6, history_out7);
+    history_out[ulong(j) * width + c] = bfloat(at(int(rows.rows) - history + j));
+  }
+}
+
+// Neutral PLE convolution variant for chunks holding continuous PHOTON latent rows:
+// latent rows skip adding the lexical convolution output to `streams` while still
+// preserving convolution history for subsequent verbatim rows.
+kernel void ngram_embedding_conv_masked(device const bfloat *input [[buffer(0)]],
+                                        device const bfloat *history_in0 [[buffer(1)]],
+                                        device const bfloat *history_in1 [[buffer(2)]],
+                                        device const bfloat *history_in2 [[buffer(3)]],
+                                        device const bfloat *history_in3 [[buffer(4)]], device const bfloat *history_in4 [[buffer(5)]], device const bfloat *history_in5 [[buffer(6)]], device const bfloat *history_in6 [[buffer(7)]], device const bfloat *history_in7 [[buffer(8)]],
+                                        device bfloat *history_out0 [[buffer(9)]],
+                                        device bfloat *history_out1 [[buffer(10)]],
+                                        device bfloat *history_out2 [[buffer(11)]],
+                                        device bfloat *history_out3 [[buffer(12)]], device bfloat *history_out4 [[buffer(13)]], device bfloat *history_out5 [[buffer(14)]], device bfloat *history_out6 [[buffer(15)]], device bfloat *history_out7 [[buffer(16)]],
+                                        device const float *taps [[buffer(17)]],
+                                        device const float *gated [[buffer(18)]],
+                                        device float *streams [[buffer(19)]],
+                                        device const SplashLaneRows *layout [[buffer(20)]],
+                                        device const SplashTreeRow *tree [[buffer(21)]],
+                                        device const uint *latent_mask [[buffer(22)]],
+                                        constant NgramEmbeddingParams &p [[buffer(23)]],
+                                        uint3 group [[threadgroup_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]]) {
+  const uint width = p.streams * p.hidden;
+  const uint c = group.y * kRowThreads + tid, row = group.x, s = group.z;
+  if (c >= width || s >= min(p.sequences, SPLASH_MAXIMUM_BATCH_WIDTH)) return;
+  const SplashLaneRows rows = layout[s];
+  if (ulong(rows.first) + rows.rows > p.rows) return;
+  device const bfloat *sequence = input + ulong(rows.first) * width;
+  device const bfloat *history_in = SPLASH_LANE_BINDING(s, history_in0, history_in1, history_in2, history_in3, history_in4, history_in5, history_in6, history_in7);
+  const int history = int((p.taps - 1) * p.dilation);
+  const auto at = [&](int t) -> float {
+    return t >= 0 ? float(sequence[ulong(t) * width + c]) : float(history_in[ulong(history + t) * width + c]);
+  };
+  if (row < rows.rows) {
+    const uint packed = rows.first + row;
+    if ((latent_mask[packed >> 5u] & (1u << (packed & 31u))) != 0u) return;
+    const uint path = p.tree ? tree[packed].ancestors : 0u;
+    const int depth = p.tree ? int(tree[packed].depth) : int(row);
+    float sum = 0.0f;
+    for (uint k = 0; k < p.taps; ++k) {
+      const int back = depth - int((p.taps - 1 - k) * p.dilation);
+      sum += taps[ulong(c) * p.taps + k] * at(back >= 0 && p.tree ? int(splash_path_row(path, uint(back))) : back);
+    }
+    const ulong i = ulong(packed) * width + c;
+    streams[i] += gated[i] + splash_silu(sum);
+  } else if (p.write_history && row - rows.rows < uint(history)) {
     const int j = int(row - rows.rows);
     device bfloat *history_out = SPLASH_LANE_BINDING(s, history_out0, history_out1, history_out2, history_out3, history_out4, history_out5, history_out6, history_out7);
     history_out[ulong(j) * width + c] = bfloat(at(int(rows.rows) - history + j));

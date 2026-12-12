@@ -155,6 +155,23 @@ public:
   void add(metal::CommandGraph &graph, const DraftSelectorBuffers &buffers, const DraftCodebooks &codebooks,
            DraftVocabulary vocabulary, uint32_t stride, std::span<const DraftTreeLane> lanes, uint32_t shards,
            float softcap = 0.0F) const;
+  void addTop16(metal::CommandGraph &graph, const metal::MetalBuffer &logits, const metal::MetalBuffer &partialIds,
+                const metal::MetalBuffer &partialValues, DraftVocabulary vocabulary, uint32_t stride, uint32_t lanes,
+                uint32_t shards) const;
+  void addChainPrepare(metal::CommandGraph &graph, const DraftSelectorBuffers &selection,
+                       const metal::MetalBuffer &draftInputTokens, const metal::MetalBuffer &chainState,
+                       uint32_t lanes, uint32_t activeMask, float minLeafEstimate) const;
+  static void addChainBridge(metal::CommandGraph &graph, const metal::MetalBuffer &embedded,
+                             const metal::MetalBuffer &step1Hidden, const metal::MetalBuffer &step2Hidden0,
+                             const metal::MetalBuffer &bridgeOut, uint32_t lanes, uint32_t hidden, bool hasBridge);
+  static void addChainRestoreMaskTokens(metal::CommandGraph &graph, const metal::MetalBuffer &chainState,
+                                        const metal::MetalBuffer &draftInputTokens, uint32_t lanes);
+  static void addChainRingCopy(metal::CommandGraph &graph, const metal::MetalBuffer &keys,
+                               const metal::MetalBuffer &values, const metal::MetalBuffer &backupSlice,
+                               uint32_t kvHeads, uint32_t headDimension, uint32_t startPosition, bool backup);
+  void addChainExtend(metal::CommandGraph &graph, const DraftSelectorBuffers &selection,
+                      const DraftCodebooks &codebooks, const metal::MetalBuffer &chainState,
+                      std::span<const DraftTreeLane> lanes, uint32_t shards, float softcap) const;
   // After add: the rows of a decode step of `step.lanes` lanes
   // (VerifyRowsParams), the trees' best rows that the step's rows and its
   // lane cap hold, none past an anchor estimated below `floor`, each lane's

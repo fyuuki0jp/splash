@@ -97,6 +97,10 @@ Qwen4ExpTarget::Qwen4ExpTarget(const Qwen4ExpWeights &weights, const QwenTargetG
 
 QwenTargetScratchBytes Qwen4ExpTarget::allocatedScratchBytes() const noexcept { return steps_.allocatedBytes(); }
 
+const Qwen4PhotonWeights *Qwen4ExpTarget::photonWeights() const noexcept {
+  return weights_.photon ? &*weights_.photon : nullptr;
+}
+
 std::vector<uint32_t> Qwen4ExpTarget::verifyTableRows(const ops::LaneRows &rows) const {
   return steps_.verifyPleRows(rows);
 }
@@ -113,6 +117,7 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
     PrefillStep &step = steps[index];
     planAttention(step);
     step.indexOffsets = offsets;
+    step.latentRowMask = chunks[index].latentRowMask;
     if (const QwenTargetDecodeBuffers *d = step.decode) {
       // A decode step's inputs are its lanes' (prepareVerifyLane,
       // addVerifyInput): the QSA blocks a lane's rows may complete from its
@@ -211,8 +216,13 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
     addPleGather(step.graph, h, rows * geometry_.pleHeads());
     linear.addProjection(step.graph, h.pleRows, ple.key, h.gate, rows, b.linearScratch);
     linear.addProjection(step.graph, h.pleRows, ple.value, h.pleValue, rows, b.linearScratch);
-    ops::NgramEmbedding::addGate(step.graph, h.gate, h.pleValue, h.streams, ple.keyNorm, ple.queryNorm,
-                                 ple.convolutionNorm, h.pleGated, h.pleConvolution, ps, rows);
+    if (step.latentRowMask)
+      ops::NgramEmbedding::addGateMasked(step.graph, h.gate, h.pleValue, h.streams, ple.keyNorm, ple.queryNorm,
+                                         ple.convolutionNorm, step.latentRowMask, h.pleGated, h.pleConvolution, ps,
+                                         rows);
+    else
+      ops::NgramEmbedding::addGate(step.graph, h.gate, h.pleValue, h.streams, ple.keyNorm, ple.queryNorm,
+                                   ple.convolutionNorm, h.pleGated, h.pleConvolution, ps, rows);
     // Every sequence's rows after its history in one dispatch, by the step's
     // layout: a prompt sequence's in order, writing its history after them
     // (and a state captured inside the command the history after its row),
@@ -231,9 +241,15 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
     } else {
       layoutRows = promptRows(step.sequences, rows);
     }
-    ops::NgramEmbedding::addConvolution(step.graph, u16Rows(h.pleConvolution, 0, rows, ps.width()), historyIn,
-                                        historyOut, ple.convolution, f32Rows(h.pleGated, 0, rows, ps.width()),
-                                        f32Rows(h.streams, 0, rows, ps.width()), ps, b.laneRows, layoutRows, tree);
+    if (step.latentRowMask)
+      ops::NgramEmbedding::addConvolutionMasked(step.graph, u16Rows(h.pleConvolution, 0, rows, ps.width()), historyIn,
+                                                historyOut, ple.convolution, f32Rows(h.pleGated, 0, rows, ps.width()),
+                                                f32Rows(h.streams, 0, rows, ps.width()), ps, b.laneRows, layoutRows,
+                                                step.latentRowMask, tree);
+    else
+      ops::NgramEmbedding::addConvolution(step.graph, u16Rows(h.pleConvolution, 0, rows, ps.width()), historyIn,
+                                          historyOut, ple.convolution, f32Rows(h.pleGated, 0, rows, ps.width()),
+                                          f32Rows(h.streams, 0, rows, ps.width()), ps, b.laneRows, layoutRows, tree);
     for (const QwenTargetPrefillSequence &sequence : step.sequences)
       for (const QwenTargetStateCapture &capture : sequence.stateCaptures)
         addCaptureHistory(step.graph, h, sequence.rowBegin, sequence.auxiliaryIn, capture);

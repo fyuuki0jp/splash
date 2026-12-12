@@ -11,6 +11,7 @@
 #include "model/KvHistoryStream.hpp"
 #include "model/LookupProposals.hpp"
 #include "model/ModelPools.hpp"
+#include "model/PhotonContextManager.hpp"
 #include "model/QwenState.hpp"
 #include "model/QwenTarget.hpp"
 #include "model/RuntimeArenas.hpp"
@@ -455,6 +456,7 @@ struct Runtime::Impl {
       std::vector<float> joined;
     };
     std::optional<Chances> chances;
+    std::shared_ptr<const PhotonCompressedPrompt> photonPrompt;
   };
 
   // A lane's proposals of a cycle beside its draft's (proposeChain): its
@@ -762,6 +764,41 @@ struct Runtime::Impl {
   };
   PostThinkConfig postThink;
 
+  enum class ChainedDraftMode : uint8_t { Off, Auto, On };
+  ChainedDraftMode chainedDraft = ChainedDraftMode::Auto;
+  PhotonContextConfig photonConfig{};
+  float adaptiveLogitGap = 1.60F;
+  std::unordered_map<uint64_t, std::shared_ptr<const PhotonCompressedPrompt>> pendingPhotonPrompts;
+  std::vector<PhotonChunkInjection> inflightPhotonInjections;
+  std::vector<MetalBuffer> inflightChunkLatentMasks;
+
+  static float loadAdaptiveLogitGap(const PhotonContextConfig &cfg) {
+    const char *raw = std::getenv("SPLASH_PHOTON_LOGIT_GAP");
+    if (raw && *raw) {
+      char *end = nullptr;
+      const float v = std::strtof(raw, &end);
+      if (!end || *end != '\0' || !std::isfinite(v) || v < 0.0F || v > 20.0F)
+        throw std::invalid_argument("SPLASH_PHOTON_LOGIT_GAP must be in [0, 20]");
+      return v;
+    }
+    if (cfg.adaptiveConfidence >= 1.0F) return 0.0F;
+    return std::clamp((1.0F - cfg.adaptiveConfidence) * 4.0F + cfg.adaptiveMargin * 0.25F, 0.0F, 1.60F);
+  }
+
+  static ChainedDraftMode loadChainedDraftMode() {
+    const char *raw = std::getenv("SPLASH_CHAINED_DRAFT");
+    if (!raw || !*raw)
+      return ChainedDraftMode::Auto;
+    std::string_view v(raw);
+    if (v == "0" || v == "off" || v == "false")
+      return ChainedDraftMode::Off;
+    if (v == "1" || v == "on" || v == "true")
+      return ChainedDraftMode::On;
+    if (v == "auto")
+      return ChainedDraftMode::Auto;
+    throw std::invalid_argument("SPLASH_CHAINED_DRAFT must be auto, on, or off");
+  }
+
   static PostThinkConfig loadPostThinkConfig(uint32_t vocabularySize) {
     PostThinkConfig cfg;
     const char *raw = std::getenv("SPLASH_POST_THINK_SAMPLING");
@@ -966,9 +1003,11 @@ struct Runtime::Impl {
     // unless an earlier start of this model and build on this Mac did; a
     // target whose experts stream measures none, its cycles' cost line
     // pricing its rows (CostLine), whose steps end at the classes' last rows.
-    std::optional<std::pair<ops::MoeShape, uint32_t>> moe;
-    if (geometry.target.ffnKind == QwenFfnKind::SparseMoe)
-      moe.emplace(geometry.target.moeShape(), geometry.target.moeRouterFormat);
+    std::optional<std::pair<ops::MoeShape, uint32_t>> decodeMoe, prefillMoe;
+    if (geometry.target.ffnKind == QwenFfnKind::SparseMoe) {
+      decodeMoe.emplace(targetModel->decodeMoeShape(), geometry.target.moeRouterFormat);
+      prefillMoe.emplace(geometry.target.moeShape(), geometry.target.moeRouterFormat);
+    }
     mostStepRows = geometry.target.stepRows();
     if (model.expertStore())
       mostStepRows = std::min(mostStepRows, model.expertStore()->maxCycleRows());
@@ -978,7 +1017,7 @@ struct Runtime::Impl {
                                    .relativeAttention = !layout.relativeAttention().empty()};
     }, geometry.layout);
     for (uint32_t lanes = 1; lanes <= kLaneCount; ++lanes)
-      stepClasses[lanes - 1] = operators.decodeRowClasses(mostStepRows, moe, rowKernels, lanes);
+      stepClasses[lanes - 1] = operators.decodeRowClasses(mostStepRows, decodeMoe, rowKernels, lanes);
     // A target whose layers attend through relative attention picks those
     // kernels by a chunk's rows too, in each variant its layout states
     // (QwenHybridLayout::relativeAttention), over its KV pages.
@@ -988,7 +1027,7 @@ struct Runtime::Impl {
           return std::vector<ops::RelativeAttentionVariant>(variants.begin(), variants.end());
         },
         geometry.layout);
-    prefillClasses = operators.prefillRowClasses(moe, relativeAttention, geometry.target.kvLayout);
+    prefillClasses = operators.prefillRowClasses(prefillMoe, relativeAttention, geometry.target.kvLayout);
     if (value.verifyRows == VerifyRows::Auto) {
       verifyBudget.emplace();
       if (model.expertStore()) {
@@ -1030,6 +1069,9 @@ struct Runtime::Impl {
       pools.push_back(&embeddingsPool);
     }
     postThink = loadPostThinkConfig(geometry.target.vocabularySize);
+    chainedDraft = loadChainedDraftMode();
+    photonConfig = PhotonContextManager::configFromEnv();
+    adaptiveLogitGap = loadAdaptiveLogitGap(photonConfig);
     preparePolicyPipelines();
   }
 
@@ -2360,6 +2402,20 @@ struct Runtime::Impl {
     SpilledKvReads reads;
     static_cast<void>(targetModel->addPrefill(graph, std::span(&chunk, 1), kvPages, reads,
                                               {0, geometry.target.layers}, nullptr));
+    if (const Qwen4PhotonWeights *ph = targetModel->photonWeights()) {
+      const MetalBuffer dummyMask = prefillArena->get(PrefillTensor::InputTokens, 0);
+      const QwenTargetPrefillChunk maskedChunk{
+          prefillBuffers(*prefillArena, 0), std::span(&sequence, 1), rows, nullptr, dummyMask};
+      static_cast<void>(targetModel->addPrefill(graph, std::span(&maskedChunk, 1), kvPages, reads,
+                                                {0, geometry.target.layers}, nullptr));
+      ops::PhotonHierarchy::addScatterLatentRows(graph, prefillBuffers(*prefillArena, 0).hidden[1], dummyMask,
+                                                 prefillBuffers(*prefillArena, 0).hidden[0], 1, ph->hiddenSize);
+      ops::PhotonHierarchy::addSummarize(graph, prefillBuffers(*prefillArena, 0).hidden[0], ph->l1,
+                                         prefillBuffers(*prefillArena, 0).hidden[1],
+                                         prefillBuffers(*prefillArena, 0).hidden[1], 1,
+                                         std::min(rows, ph->l1ChunkTokens), ph->hiddenSize, ph->rank, ph->recallDim,
+                                         true);
+    }
     backend.preparePipelines(graph.dispatches());
   }
 
@@ -2655,6 +2711,10 @@ struct Runtime::Impl {
     imageRuns.reserve(uint64_t{chunks.size()} * kLaneCount);
     std::vector<QwenTargetPrefillChunk> modelChunks;
     modelChunks.reserve(chunks.size());
+    if (begins) {
+      inflightPhotonInjections.clear();
+      inflightChunkLatentMasks.assign(chunks.size(), MetalBuffer{});
+    }
     for (uint32_t c = 0; c < chunks.size(); ++c) {
       const PrefillChunk &chunk = chunks[c];
       const auto p = [&](PrefillTensor tensor) { return prefillArena->get(tensor, c); };
@@ -2671,8 +2731,26 @@ struct Runtime::Impl {
         const PrefillSequence &sequence = chunk.sequences[s];
         const ModelBatchItem &part = sequence.part;
         std::vector<QwenTargetImageRows> &imageRows = imageRuns.emplace_back();
-        if (begins)
+        if (begins) {
           imageRows = addImageRows(graph, encodes, *sequence.entry, part, model.buffers.hidden[0], sequence.rowBegin);
+          if (sequence.entry->photonPrompt) {
+            const PhotonContextManager::SequenceSpan sp{part.logicalPosition, part.tokenCount, sequence.rowBegin};
+            PhotonChunkInjection inj = PhotonContextManager::injectPrefillChunk(
+                backend, graph, *sequence.entry->photonPrompt, std::span(&sp, 1), model.buffers.hidden[0], chunk.rows,
+                geometry.target.hiddenSize);
+            if (inj.injectedCount) {
+              const uint32_t maskWords = (chunk.rows + 31U) / 32U;
+              if (!inflightChunkLatentMasks[c]) {
+                inflightChunkLatentMasks[c] = inj.latentRowMask;
+              } else {
+                auto *dst = static_cast<uint32_t *>(inflightChunkLatentMasks[c].contents());
+                const auto *src = static_cast<const uint32_t *>(inj.latentRowMask.contents());
+                for (uint32_t w = 0; w < maskWords; ++w) dst[w] |= src[w];
+              }
+              inflightPhotonInjections.push_back(std::move(inj));
+            }
+          }
+        }
         const GdnParityBuffers &in = *from[sequence.lane], &out = *written[c][s];
         from[sequence.lane] = &out;
         QwenTargetPrefillSequence &destination = sequences[c].emplace_back();
@@ -2708,6 +2786,8 @@ struct Runtime::Impl {
         }
       }
       model.sequences = sequences[c];
+      if (c < inflightChunkLatentMasks.size() && inflightChunkLatentMasks[c])
+        model.latentRowMask = inflightChunkLatentMasks[c];
     }
     const std::vector<MetalBuffer> finalHidden =
         targetModel->addPrefill(graph, modelChunks, kvPages, reads, layers, aneFfn);
@@ -2793,7 +2873,12 @@ struct Runtime::Impl {
   // A target that folds its state at a boundary inside a verify's retained
   // rows (QwenTarget::foldsState) captures it there; one whose commit alone
   // writes its auxiliary state has none of a fold's rows alone to give.
-  bool capturesInDecode() const noexcept { return targetModel->foldsState(); }
+  // Reduced-expert decode (e.g. adaptive 6-expert mode) alters KV/hidden states
+  // relative to full-expert prefill, so keep those states out of exact caches.
+  bool capturesInDecode() const noexcept {
+    return targetModel->foldsState() &&
+           targetModel->decodeMoeShape().expertsPerToken == geometry.target.moeShape().expertsPerToken;
+  }
 
   // The state a decode item captures, at most one: at the page boundary
   // past the lane's position that a verify block's rows may reach within the
@@ -2969,7 +3054,7 @@ struct Runtime::Impl {
     }
     const DFlashDraftStep draft = draftModel.step(std::span(cacheLengths).first(lanes),
                                                   std::span(tokens).first(lanes), std::span(trees).first(lanes));
-    draftModel.addDecode(graph, std::move(buffers), draft);
+    draftModel.addDecode(graph, buffers, draft);
     const ops::DraftSelectorBuffers selection{
         d(DecodeTensor::Logits),          d(DecodeTensor::TopPartialIds),   d(DecodeTensor::TopPartialValues),
         d(DecodeTensor::Candidates),      d(DecodeTensor::Unary),           d(DecodeTensor::SelectorHidden),
@@ -2979,6 +3064,33 @@ struct Runtime::Impl {
         d(DecodeTensor::InputTokens),     d(DecodeTensor::TreeRows),        d(DecodeTensor::LaneLayout),
         d(DecodeTensor::VerifySources)};
     draftModel.addSelection(graph, selection, draft);
+    if (chainedDraft != ChainedDraftMode::Off) {
+      const bool hasDistilledBridge = model.draft.chainedContextProjection.has_value();
+      const bool stepCanVerifyChain =
+          step.laneCap > kDraftRows && step.rows >= lanes + kDraftRows &&
+          (photonConfig.mode != PhotonMode::Adaptive || photonConfig.adaptiveMaxHorizon > kDraftProposalTokens);
+      uint32_t chainMask = 0;
+      if (stepCanVerifyChain) {
+        for (uint32_t lane = 0; lane < lanes; ++lane) {
+          const bool eligible =
+              !proposals[lane].forced && depths[lane] > kDraftProposalTokens &&
+              (chainedDraft == ChainedDraftMode::On || hasDistilledBridge ||
+               photonConfig.mode == PhotonMode::Adaptive);
+          if (eligible)
+            chainMask |= (1U << lane);
+        }
+      }
+      if (chainMask != 0 || graph.preparesAlternates()) {
+        const float minLeaf = (photonConfig.mode == PhotonMode::Adaptive) ? 0.01F : 0.05F;
+        draftModel.addChainedStep(
+            graph, buffers, selection, d(DecodeTensor::DraftInputTokens), d(DecodeTensor::ContextProjected),
+            d(DecodeTensor::ContextHidden), d(DecodeTensor::ContextKv), d(DecodeTensor::DraftChainScratch), draft,
+            chainMask, minLeaf,
+            [this](CommandGraph &g, const MetalBuffer &inToks, const MetalBuffer &outEmb, uint32_t count) {
+              targetModel->addDraftEmbedding(g, inToks, outEmb, count);
+            });
+      }
+    }
     ops::DraftSelector::addVerifyRows(graph, selection, step, floor);
   }
 
@@ -3106,14 +3218,26 @@ struct Runtime::Impl {
   // block, and its host chain's, or where it proposes none, those of its last
   // chain's path that draft steps joined, which its draft proposes again.
   std::vector<float> laneCurve(const Request &entry, const LaneProposals &proposals, uint32_t depth) const {
-    static const std::vector<float> unknown(kDraftRows - 1, 1.0F);
+    static const std::vector<float> unknownSingle(kDraftRows - 1, 1.0F);
+    static const std::vector<float> unknownChained(kDecodeRows - 1, 1.0F);
+    const std::vector<float> &unknown =
+        (chainedDraft != ChainedDraftMode::Off &&
+         (chainedDraft == ChainedDraftMode::On || model.draft.chainedContextProjection.has_value() ||
+          photonConfig.mode == PhotonMode::Adaptive))
+            ? unknownChained
+            : unknownSingle;
     std::span<const float> draft, chain = proposals.chances;
     if (!proposals.forced) {
       draft = entry.chances ? std::span<const float>(entry.chances->draft) : std::span<const float>(unknown);
       if (!proposals.chain && entry.chances)
         chain = entry.chances->joined;
     }
-    return VerifyBudget::laneChances(draft, chain, depth);
+    std::vector<float> curve = VerifyBudget::laneChances(draft, chain, depth);
+    if (photonConfig.mode == PhotonMode::Adaptive && !proposals.forced) {
+      for (float &c : curve)
+        c = std::min(0.98F, c * 1.25F + 0.04F);
+    }
+    return curve;
   }
 
   // A cycle's step over curves.size() lanes, each holding at most `holds`
@@ -3133,8 +3257,37 @@ struct Runtime::Impl {
     const auto lanes = static_cast<uint32_t>(curves.size());
     if (forcedStep)
       return {.step = StepCosts::forced(lanes, forcedStep->rows, forcedStep->laneCap), .floor = forcedStep->floor};
-    if (!stepCosts && !costLine)
-      return {.step = StepCosts::block(holds)};
+    if (photonConfig.mode == PhotonMode::Adaptive && !constrained && !costLine &&
+        (!stepCosts || !stepCosts->measured(lanes))) {
+      const uint32_t horizonRows = std::min<uint32_t>(kDecodeRows, photonConfig.adaptiveMaxHorizon + 1U);
+      uint32_t totalRows = 0;
+      uint32_t maxHold = 1;
+      for (const uint32_t h : holds) {
+        const uint32_t capped = std::min(h, horizonRows);
+        totalRows += capped;
+        maxHold = std::max(maxHold, capped);
+      }
+      totalRows = std::min(totalRows, mostStepRows);
+      const uint32_t cap = maxHold > kDraftRows ? horizonRows : kDraftRows;
+      return {.step = StepCosts::forced(lanes, std::max(lanes, totalRows), cap)};
+    }
+    if ((!stepCosts || !stepCosts->measured(lanes)) && !costLine) {
+      if (chainedDraft == ChainedDraftMode::On ||
+          (chainedDraft == ChainedDraftMode::Auto && model.draft.chainedContextProjection.has_value())) {
+        uint32_t totalRows = 0;
+        uint32_t maxHold = 1;
+        for (const uint32_t h : holds) {
+          const uint32_t capped = std::min(h, kDecodeRows);
+          totalRows += capped;
+          maxHold = std::max(maxHold, capped);
+        }
+        totalRows = std::min(totalRows, mostStepRows);
+        const uint32_t cap = maxHold > kDraftRows ? kDecodeRows : kDraftRows;
+        return {.step = StepCosts::forced(lanes, std::max(lanes, totalRows), cap)};
+      }
+      if (!stepCosts)
+        return {.step = StepCosts::block(holds)};
+    }
     std::array<std::span<const float>, kLaneCount> chances{};
     for (uint32_t lane = 0; lane < lanes; ++lane)
       chances[lane] = curves[lane];
@@ -3263,16 +3416,34 @@ struct Runtime::Impl {
       throw std::invalid_argument("invalid DFlash acceptance batch");
     }
     const uint32_t width = static_cast<uint32_t>(lanes.size());
-    sampling.addAcceptance(
-        graph,
-        {decodeArena->batchSlice(DecodeTensor::InputTokens, width),
-         decodeArena->batchSlice(DecodeTensor::TreeRows, width),
-         decodeArena->batchSlice(DecodeTensor::OutputTokens, width),
-         decodeArena->batchSlice(DecodeTensor::RetainedCount, width),
-         decodeArena->batchSlice(DecodeTensor::AcceptedCount, width),
-         decodeArena->batchSlice(DecodeTensor::RetainedRows, width),
-         decodeArena->batchSlice(DecodeTensor::LaneLayout, width)},
-        step, maximumRetained, geometry.target.stopTokens);
+    const ops::AcceptanceBuffers accBufs{decodeArena->batchSlice(DecodeTensor::InputTokens, width),
+                                         decodeArena->batchSlice(DecodeTensor::TreeRows, width),
+                                         decodeArena->batchSlice(DecodeTensor::OutputTokens, width),
+                                         decodeArena->batchSlice(DecodeTensor::RetainedCount, width),
+                                         decodeArena->batchSlice(DecodeTensor::AcceptedCount, width),
+                                         decodeArena->batchSlice(DecodeTensor::RetainedRows, width),
+                                         decodeArena->batchSlice(DecodeTensor::LaneLayout, width)};
+    if (photonConfig.mode == PhotonMode::Adaptive || graph.preparesAlternates()) {
+      uint32_t adaptiveMask = 0;
+      if (photonConfig.mode == PhotonMode::Adaptive && adaptiveLogitGap > 0.0F) {
+        for (uint32_t lane = 0; lane < width; ++lane) {
+          const SamplingParameters &sp = (lanes[lane]->postThinkPhase && lanes[lane]->postThinkSampling)
+                                             ? *lanes[lane]->postThinkSampling
+                                             : lanes[lane]->sampling;
+          const bool supportCompatible =
+              sp.temperature == 0.0F || (sp.topK != 1U && sp.topP >= 1.0F && sp.minP <= 0.0F);
+          if (lanes[lane]->constraint == ConstraintMode::None && !lanes[lane]->thinking && supportCompatible)
+            adaptiveMask |= (1U << lane);
+        }
+      }
+      if (adaptiveMask != 0 || graph.preparesAlternates()) {
+        sampling.addAcceptanceAdaptive(graph, accBufs, decodeArena->all(DecodeTensor::Logits), step, maximumRetained,
+                                       geometry.target.stopTokens, adaptiveMask, adaptiveLogitGap);
+        if (!graph.preparesAlternates())
+          return;
+      }
+    }
+    sampling.addAcceptance(graph, accBufs, step, maximumRetained, geometry.target.stopTokens);
   }
 
   // Each lane's accepted path's K/V at the slots of their depths, through the
@@ -3882,6 +4053,37 @@ Runtime::~Runtime() = default;
 
 void Runtime::checkHealth() { impl_->backend.checkHealth(); }
 
+std::optional<PhotonCompressedPrompt>
+Runtime::compressLogicalPrompt(std::span<const uint32_t> logicalTokens) {
+  return PhotonContextManager::compressPrompt(impl_->backend, *impl_->targetModel, logicalTokens, impl_->photonConfig);
+}
+
+void Runtime::attachPhotonPrompt(uint64_t requestId,
+                                 std::shared_ptr<const PhotonCompressedPrompt> compressed) {
+  if (compressed)
+    impl_->pendingPhotonPrompts[requestId] = std::move(compressed);
+  else
+    impl_->pendingPhotonPrompts.erase(requestId);
+}
+
+void Runtime::prepareSubmittedPrompt(uint64_t requestId, std::vector<uint32_t> &prompt,
+                                     uint32_t maxNewTokens, uint32_t maxContext) {
+  if (impl_->photonConfig.mode == PhotonMode::Off || !impl_->targetModel->photonWeights()) return;
+  const bool needsCompression =
+      prompt.size() > impl_->photonConfig.exactThresholdTokens ||
+      prompt.size() + uint64_t{maxNewTokens} > maxContext;
+  if (!needsCompression) return;
+  PhotonContextConfig cfg = impl_->photonConfig;
+  const uint32_t available = maxContext > maxNewTokens ? maxContext - maxNewTokens : 0U;
+  cfg.maxPhysicalTokens = std::min(cfg.maxPhysicalTokens, available);
+  if (cfg.maxPhysicalTokens < 64U) return;
+  if (auto compressed = PhotonContextManager::compressPrompt(impl_->backend, *impl_->targetModel, prompt, cfg)) {
+    auto shared = std::make_shared<const PhotonCompressedPrompt>(std::move(*compressed));
+    prompt = shared->physicalTokens;
+    impl_->pendingPhotonPrompts[requestId] = std::move(shared);
+  }
+}
+
 void Runtime::beginColdRequest(const ModelRequest &request,
                                uint32_t stateLane) {
   if (const StateAdmission admission = beginAt(request, stateLane); !admission.granted()) {
@@ -3989,6 +4191,11 @@ StateAdmission Runtime::beginAt(const ModelRequest &request, uint32_t stateLane)
   entry.resident = true;
   entry.images = std::move(images);
   entry.restoredTokens = request.restoredTokens;
+  if (const auto found = impl_->pendingPhotonPrompts.find(request.id);
+      found != impl_->pendingPhotonPrompts.end() && found->second->physicalTokens.size() == request.prompt.size()) {
+    entry.photonPrompt = std::move(found->second);
+    impl_->pendingPhotonPrompts.erase(found);
+  }
   impl_->bindPenalties(entry, request.prompt);
   auto [_, inserted] = impl_->requests.emplace(request.id, std::move(entry));
   if (!inserted) {
@@ -4710,6 +4917,7 @@ Runtime::provideMask(uint64_t requestId, std::span<const uint32_t> words, std::s
 }
 
 void Runtime::end(uint64_t requestId) {
+  impl_->pendingPhotonPrompts.erase(requestId);
   auto found = impl_->requests.find(requestId);
   if (found == impl_->requests.end())
     return;

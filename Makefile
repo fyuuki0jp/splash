@@ -273,6 +273,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/Normalization.cpp \
 	runtime/ops/HyperConnection.cpp \
 	runtime/ops/NgramEmbedding.cpp \
+	runtime/ops/PhotonHierarchy.cpp \
 	runtime/ops/ShortConvolution.cpp \
 	runtime/ops/BlockResidualMix.cpp \
 	runtime/ops/MessageGate.cpp \
@@ -336,6 +337,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/Qwen4Exp.cpp \
 	runtime/model/Qwen4Steps.cpp \
 	runtime/model/Qwen4ExpTarget.cpp \
+	runtime/model/PhotonContextManager.cpp \
 	runtime/model/Flint.cpp \
 	runtime/model/Inkling2Loop.cpp \
 	runtime/model/Inkling2LoopGguf.cpp \

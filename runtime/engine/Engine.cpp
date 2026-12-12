@@ -102,15 +102,13 @@ Engine::Engine(EngineConfig config, Cache &cache, model::Model &model,
 Engine::~Engine() { config_.governor->ledger().removeSource(victims_); }
 
 void Engine::submit(EngineRequest value) {
-  const auto outOfVocabulary = [&](uint32_t token) {
-    return token >= config_.vocabularySize;
-  };
-  if (value.prompt.size() + value.maxNewTokens > config_.maxContext) {
-    throw std::invalid_argument("request exceeds the context window");
-  }
-  if (std::any_of(value.prompt.begin(), value.prompt.end(), outOfVocabulary)) {
+  const auto outOfVocabulary = [&](uint32_t token) { return token >= config_.vocabularySize; };
+  if (std::any_of(value.prompt.begin(), value.prompt.end(), outOfVocabulary))
     throw std::invalid_argument("prompt token is out of vocabulary");
-  }
+  if (value.images.empty())
+    model_.prepareSubmittedPrompt(value.id, value.prompt, value.maxNewTokens, config_.maxContext);
+  if (value.prompt.size() + value.maxNewTokens > config_.maxContext)
+    throw std::invalid_argument("request exceeds the context window");
   if (std::any_of(value.scoreTokens.begin(), value.scoreTokens.end(),
                   outOfVocabulary)) {
     throw std::invalid_argument("score token is out of vocabulary");

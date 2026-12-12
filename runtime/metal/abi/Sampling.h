@@ -342,3 +342,20 @@ struct AcceptBatchParams {
 
 static_assert(sizeof(AcceptBatchParams) == 16 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Batched acceptance parameters are the same size on both sides");
+
+// Confidence-gated Coarse-Fine RecGen acceptance (SPLASH_PHOTON_MODE=adaptive):
+// accepts exact target selections first, and on non-stop unconstrained lanes
+// marked in `adaptive_mask` also accepts the highest-target-logit drafted child
+// whenever the 40-layer target's logit gap `(selected_logit - child_logit)` is
+// within `max_logit_gap` nats (preserving 100% exact 40-layer KV/GDN/PLE states).
+struct AcceptAdaptiveBatchParams {
+  uint32_t remaining[SPLASH_MAXIMUM_BATCH_WIDTH];
+  uint32_t stop_tokens[SPLASH_STOP_TOKENS];
+  uint32_t vocabulary;
+  uint32_t adaptive_mask;
+  float max_logit_gap;
+  uint32_t pad;
+};
+
+static_assert(sizeof(AcceptAdaptiveBatchParams) == 32 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
+              "Adaptive batched acceptance parameters are the same size on both sides");

@@ -48,6 +48,11 @@ struct NgramEmbedding final {
                       metal::MetalBuffer streams, const NormWeights &keyNorm, const NormWeights &queryNorm,
                       const NormWeights &convolutionNorm, metal::MetalBuffer gated,
                       metal::MetalBuffer convolutionInput, NgramShape shape, uint32_t rows);
+  static void addGateMasked(metal::CommandGraph &graph, metal::MetalBuffer key, metal::MetalBuffer value,
+                            metal::MetalBuffer streams, const NormWeights &keyNorm, const NormWeights &queryNorm,
+                            const NormWeights &convolutionNorm, metal::MetalBuffer latentMask,
+                            metal::MetalBuffer gated, metal::MetalBuffer convolutionInput, NgramShape shape,
+                            uint32_t rows);
   // The convolution of a command's sequences' rows (a prompt chunk's
   // sequences, or a verify step's lanes) as its layout holds them (`layout`,
   // a SplashLaneRows a sequence, of `rows`), in one dispatch whose grid spans
@@ -61,6 +66,12 @@ struct NgramEmbedding final {
                              std::span<const metal::MetalBuffer> historyOut, metal::MetalBuffer taps,
                              metal::MetalBuffer gated, metal::MetalBuffer streams, NgramShape shape,
                              metal::MetalBuffer layout, const LayoutRows &rows, metal::MetalBuffer tree = {});
+  static void addConvolutionMasked(metal::CommandGraph &graph, metal::MetalBuffer convolutionInput,
+                                   std::span<const metal::MetalBuffer> historyIn,
+                                   std::span<const metal::MetalBuffer> historyOut, metal::MetalBuffer taps,
+                                   metal::MetalBuffer gated, metal::MetalBuffer streams, NgramShape shape,
+                                   metal::MetalBuffer layout, const LayoutRows &rows, metal::MetalBuffer latentMask,
+                                   metal::MetalBuffer tree = {});
   // The history after the first `rows` rows of one sequence's prefill (a
   // state captured inside its command).
   static void addHistory(metal::CommandGraph &graph, metal::MetalBuffer convolutionInput,

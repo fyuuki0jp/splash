@@ -104,6 +104,8 @@ gguf::Image modelImage(const SafetensorsCheckpoint &checkpoint, const DFlashDraf
   b.stored(selector + "predecessor_codebook", {layout.vocabularySize, layout.selectorRank});
   b.stored(selector + "successor_codebook", {layout.vocabularySize, layout.selectorRank});
   if (checkpoint.find(kDraftMaskEmbedding)) b.stored(std::string(kDraftMaskEmbedding), {hidden});
+  if (checkpoint.find(std::string(kDraftChainedContext) + ".weight"))
+    b.projection({{std::string(kDraftChainedContext), hidden}}, 2 * hidden);
   return b.finish();
 }
 
@@ -143,6 +145,10 @@ WeightFile DraftCheckpointLoader::model() { return open(planned_->images.size() 
 
 bool DraftCheckpointLoader::hasMaskEmbedding() const noexcept {
   return planned_->checkpoint.find(kDraftMaskEmbedding) != nullptr;
+}
+
+bool DraftCheckpointLoader::hasChainedContext() const noexcept {
+  return planned_->checkpoint.find(std::string(kDraftChainedContext) + ".weight") != nullptr;
 }
 
 } // namespace splash::model

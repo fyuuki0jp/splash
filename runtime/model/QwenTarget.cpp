@@ -12,8 +12,10 @@
 #include "ops/RowCopy.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <variant>
 
@@ -70,6 +72,26 @@ QwenTarget::QwenTarget(const QwenTargetWeightsBase &weights, const QwenTargetGeo
                        metal::MetalBackend &backend, const ops::ExecutionPlans &operators)
     : weightsBase_(weights), geometry_(geometry), backend_(backend), operators_(operators) {
   if (!geometry_.valid()) throw std::invalid_argument("Qwen target weights do not match execution geometry");
+}
+
+ops::MoeShape QwenTarget::decodeMoeShape() const noexcept {
+  ops::MoeShape s = geometry_.moeShape();
+  if (geometry_.ffnKind != QwenFfnKind::SparseMoe || s.expertsPerToken <= 2) return s;
+  if (const char *raw = std::getenv("SPLASH_PHOTON_DECODE_EXPERTS"); raw && *raw) {
+    char *end = nullptr;
+    const unsigned long v = std::strtoul(raw, &end, 10);
+    if (end && *end == '\0' && v >= 2 && v <= s.expertsPerToken) {
+      s.expertsPerToken = static_cast<uint32_t>(v);
+      return s;
+    }
+  }
+  if (const char *mode = std::getenv("SPLASH_PHOTON_MODE"); mode && *mode) {
+    const std::string_view mv(mode);
+    if (mv == "adaptive" || mv == "turbo" || mv == "recgen") {
+      s.expertsPerToken = std::min<uint32_t>(s.expertsPerToken, 6U);
+    }
+  }
+  return s;
 }
 
 void QwenTarget::requireSharedAttention() const {
@@ -190,8 +212,8 @@ QwenTarget::PrefillStep QwenTarget::prefillStep(metal::CommandGraph &graph, cons
       step.pageTables[page][index] = sequence.pageTables[page];
   }
   if (geometry_.ffnKind == QwenFfnKind::SparseMoe)
-    step.moe = operators_.moe(geometry_.moeShape(), geometry_.moeRouterFormat, chunk.rows,
-                              chunk.decode ? ops::StepKind::Decode : ops::StepKind::Prefill);
+    step.moe = operators_.moe(chunk.decode ? decodeMoeShape() : geometry_.moeShape(), geometry_.moeRouterFormat,
+                              chunk.rows, chunk.decode ? ops::StepKind::Decode : ops::StepKind::Prefill);
   step.aneFfn = aneFfn;
   return step;
 }

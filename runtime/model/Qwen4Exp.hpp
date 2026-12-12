@@ -28,6 +28,7 @@
 #include "metal/abi/RoPE.h"
 #include "ops/MoE.hpp"
 #include "ops/Normalization.hpp"
+#include "ops/PhotonHierarchy.hpp"
 
 #include <array>
 #include <cstdint>
@@ -75,6 +76,16 @@ struct Qwen4ExpLayout final : QwenHybridLayout {
   std::array<char, 512> loopAdapterPath{};
   std::array<char, 65> loopAdapterSha256{};
 
+  // Optional Splash-native 2-level PHOTON sidecar (SPLASH_PHOTON_ADAPTER):
+  uint32_t photonRank = 0;
+  uint32_t photonRecallDim = 0;
+  uint32_t photonL1ChunkTokens = 0;
+  uint32_t photonL2ChunkLatents = 0;
+  uint32_t photonPrefixLatents = 0;
+  uint64_t photonAdapterBytes = 0;
+  std::array<char, 512> photonAdapterPath{};
+  std::array<char, 65> photonAdapterSha256{};
+
   [[nodiscard]] constexpr uint32_t actualWeightLayers() const noexcept { return weightLayers ? weightLayers : layers; }
   [[nodiscard]] constexpr bool isLooped() const noexcept {
     return loopPasses > 1 && loopEnd > loopStart && loopRank > 0;
@@ -105,6 +116,13 @@ struct Qwen4ExpLayout final : QwenHybridLayout {
   }
   [[nodiscard]] std::string_view loopAdapterDir() const noexcept { return std::string_view(loopAdapterPath.data()); }
   [[nodiscard]] std::string_view loopSha256() const noexcept { return std::string_view(loopAdapterSha256.data()); }
+  [[nodiscard]] constexpr bool hasPhoton() const noexcept { return photonRank > 0 && photonL1ChunkTokens > 0; }
+  [[nodiscard]] std::string_view photonAdapterDir() const noexcept {
+    return std::string_view(photonAdapterPath.data());
+  }
+  [[nodiscard]] std::string_view photonSha256() const noexcept {
+    return std::string_view(photonAdapterSha256.data());
+  }
 
   // Qwen3.8-Flash-Next's, its first family (kFamilies).
   constexpr Qwen4ExpLayout()
@@ -320,6 +338,19 @@ struct Qwen4LoopWeights final {
   }
 };
 
+struct Qwen4PhotonWeights final {
+  ops::PhotonEncoderWeights l1;
+  ops::PhotonEncoderWeights l2;
+  ops::PhotonConditionerWeights conditioner;
+  uint32_t hiddenSize = 0;
+  uint32_t rank = 0;
+  uint32_t recallDim = 0;
+  uint32_t l1ChunkTokens = 0;
+  uint32_t l2ChunkLatents = 0;
+  uint32_t prefixLatents = 0;
+  uint32_t pleEosToken = 0;
+};
+
 struct Qwen4ExpWeights final : QwenTargetWeightsBase {
   Qwen4ExpLayout layout;
   std::vector<Qwen4ExpLayerWeights> layers;
@@ -332,6 +363,7 @@ struct Qwen4ExpWeights final : QwenTargetWeightsBase {
   uint32_t pleFormat = 0;
   Qwen4PleHash pleHash;
   std::optional<Qwen4LoopWeights> loop;
+  std::optional<Qwen4PhotonWeights> photon;
 };
 
 [[nodiscard]] SafetensorsTargetPlan safetensorsTargetPlan(const Qwen4ExpLayout &layout);

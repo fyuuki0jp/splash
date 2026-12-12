@@ -703,6 +703,7 @@ enum class DecodeTensor : uint32_t {
   // (DraftTreeParams in metal/abi/Sampling.h), which the host writes.
   ChainTokens,
   ChainRates,
+  DraftChainScratch,
   // Indexed by state lane: the lane's page tables, one of
   // kMaximumPageTableEntries entries per page of a block
   // (kv::Layout::blockPages), one after another.

@@ -30,6 +30,10 @@ public:
   // Whether the checkpoint ships its mask token's embedding (kDraftMaskEmbedding),
   // which model.bin then holds after the selector's codebooks.
   [[nodiscard]] bool hasMaskEmbedding() const noexcept;
+  // Whether the checkpoint ships an optional chained self-context bridge
+  // (kDraftChainedContext, [hidden, 2 * hidden] BF16 -> af4g64) for 2-step
+  // chained DFlash2 drafting.
+  [[nodiscard]] bool hasChainedContext() const noexcept;
 
 private:
   // The checkpoint and its images, which their writers share.
@@ -50,6 +54,7 @@ private:
 // draft rows' input in place of the target's token table row, which a
 // quantized table can lose (DFlashDraft::addMaskRows).
 inline constexpr std::string_view kDraftMaskEmbedding = "mask_embedding";
+inline constexpr std::string_view kDraftChainedContext = "chained_context";
 
 // The images of a draft checkpoint, in the order DFlashDraft.cpp reads them:
 // the layers, then model.bin. The checkpoint outlives them: their rows read

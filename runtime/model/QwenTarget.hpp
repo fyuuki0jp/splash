@@ -371,11 +371,14 @@ struct QwenTargetDecodeBuffers final {
 // (ops::StepRows::laneCap), which the step's layout places
 // (QwenTargetPrefillBuffers::laneRows: the draft's selector writes it on the
 // device), its `rows` the step's.
+struct Qwen4PhotonWeights;
+
 struct QwenTargetPrefillChunk final {
   QwenTargetPrefillBuffers buffers;
   std::span<const QwenTargetPrefillSequence> sequences;
   uint32_t rows = 0;
   const QwenTargetDecodeBuffers *decode = nullptr;
+  metal::MetalBuffer latentRowMask{};
 };
 
 // The layers [first, end) of a prefill command one of its passes runs
@@ -511,6 +514,7 @@ public:
 
   // The step scratch the target allocated itself (qwenTargetScratchBytes).
   [[nodiscard]] virtual QwenTargetScratchBytes allocatedScratchBytes() const noexcept;
+  [[nodiscard]] virtual const Qwen4PhotonWeights *photonWeights() const noexcept { return nullptr; }
 
   [[nodiscard]] const ops::Projection &
   vocabularyProjection() const noexcept;
@@ -612,6 +616,7 @@ public:
   // (RuntimeInstrumentation::lastTableRows); none for a target that reads no
   // table.
   [[nodiscard]] virtual std::vector<uint32_t> verifyTableRows(const ops::LaneRows &rows) const;
+  [[nodiscard]] ops::MoeShape decodeMoeShape() const noexcept;
 
 protected:
   QwenTarget(const QwenTargetWeightsBase &weights, const QwenTargetGeometry &geometry, metal::MetalBackend &backend,

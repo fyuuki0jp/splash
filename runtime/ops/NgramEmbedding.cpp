@@ -64,6 +64,29 @@ void NgramEmbedding::addGate(metal::CommandGraph &graph, metal::MetalBuffer key,
             ngramParams(shape, rows, false), {rows, 1, 1}, {kThreads, 1, 1});
 }
 
+void NgramEmbedding::addGateMasked(metal::CommandGraph &graph, metal::MetalBuffer key, metal::MetalBuffer value,
+                                   metal::MetalBuffer streams, const NormWeights &keyNorm, const NormWeights &queryNorm,
+                                   const NormWeights &convolutionNorm, metal::MetalBuffer latentMask,
+                                   metal::MetalBuffer gated, metal::MetalBuffer convolutionInput, NgramShape shape,
+                                   uint32_t rows) {
+  requireShape(shape);
+  if (!keyNorm.float32 || !queryNorm.float32 || !convolutionNorm.float32)
+    throw std::invalid_argument("the n-gram embedding norms are not F32");
+  requireBytes(key, bfloat16Rows(shape, rows), "n-gram embedding key");
+  requireBytes(value, uint64_t{rows} * shape.hidden * sizeof(uint16_t), "n-gram embedding value");
+  requireBytes(streams, floatRows(shape, rows), "n-gram embedding streams");
+  requireBytes(keyNorm.buffer, keyNorm.bytes(shape.width()), "n-gram embedding key norm");
+  requireBytes(queryNorm.buffer, queryNorm.bytes(shape.width()), "n-gram embedding query norm");
+  requireBytes(convolutionNorm.buffer, convolutionNorm.bytes(shape.width()), "n-gram embedding convolution norm");
+  requireBytes(latentMask, uint64_t{(rows + 31U) / 32U} * sizeof(uint32_t), "n-gram embedding latent mask");
+  requireBytes(gated, floatRows(shape, rows), "n-gram embedding gated");
+  requireBytes(convolutionInput, bfloat16Rows(shape, rows), "n-gram embedding convolution input");
+  graph.add("ngram_embedding_gate_masked",
+            {std::move(key), std::move(value), std::move(streams), keyNorm.buffer, queryNorm.buffer,
+             convolutionNorm.buffer, std::move(latentMask), std::move(gated), std::move(convolutionInput)},
+            ngramParams(shape, rows, false), {rows, 1, 1}, {kThreads, 1, 1});
+}
+
 void NgramEmbedding::addConvolution(metal::CommandGraph &graph, metal::MetalBuffer convolutionInput,
                                     std::span<const metal::MetalBuffer> historyIn,
                                     std::span<const metal::MetalBuffer> historyOut, metal::MetalBuffer taps,
@@ -95,6 +118,40 @@ void NgramEmbedding::addConvolution(metal::CommandGraph &graph, metal::MetalBuff
             {std::move(convolutionInput), in[0], in[1], in[2], in[3], in[4], in[5], in[6], in[7],
              out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7], std::move(taps),
              std::move(gated), std::move(streams), std::move(layout), std::move(treeRows)},
+            ngramParams(shape, rows.rows, writeHistory, inTree, rows.sequences),
+            {rows.bound + (writeHistory ? shape.history() : 0), groups(shape.width()), rows.sequences},
+            {kThreads, 1, 1});
+}
+
+void NgramEmbedding::addConvolutionMasked(metal::CommandGraph &graph, metal::MetalBuffer convolutionInput,
+                                          std::span<const metal::MetalBuffer> historyIn,
+                                          std::span<const metal::MetalBuffer> historyOut, metal::MetalBuffer taps,
+                                          metal::MetalBuffer gated, metal::MetalBuffer streams, NgramShape shape,
+                                          metal::MetalBuffer layout, const LayoutRows &rows,
+                                          metal::MetalBuffer latentMask, metal::MetalBuffer tree) {
+  requireShape(shape);
+  const bool writeHistory = !historyOut.empty(), inTree = static_cast<bool>(tree);
+  requireLayoutRows(rows, inTree ? 32 : std::numeric_limits<uint32_t>::max());
+  if (historyIn.size() != rows.sequences || (writeHistory && historyOut.size() != rows.sequences) ||
+      (inTree && writeHistory))
+    throw std::invalid_argument("invalid n-gram embedding convolution");
+  if (inTree) requireBytes(tree, uint64_t{rows.rows} * sizeof(SplashTreeRow), "n-gram embedding tree rows");
+  requireBytes(layout, uint64_t{rows.sequences} * sizeof(SplashLaneRows), "n-gram embedding layout");
+  requireBytes(convolutionInput, bfloat16Rows(shape, rows.rows), "n-gram embedding convolution input");
+  for (const metal::MetalBuffer &history : historyIn)
+    requireBytes(history, historyBytes(shape), "n-gram embedding history");
+  for (const metal::MetalBuffer &history : historyOut)
+    requireBytes(history, historyBytes(shape), "n-gram embedding next history");
+  requireBytes(taps, uint64_t{shape.width()} * shape.taps * sizeof(float), "n-gram embedding convolution taps");
+  requireBytes(gated, floatRows(shape, rows.rows), "n-gram embedding gated");
+  requireBytes(streams, floatRows(shape, rows.rows), "n-gram embedding streams");
+  requireBytes(latentMask, uint64_t{(rows.rows + 31U) / 32U} * sizeof(uint32_t), "n-gram embedding latent mask");
+  const auto in = laneBindings(historyIn), out = laneBindings(writeHistory ? historyOut : historyIn);
+  metal::MetalBuffer treeRows = inTree ? std::move(tree) : taps;
+  graph.add("ngram_embedding_conv_masked",
+            {std::move(convolutionInput), in[0], in[1], in[2], in[3], in[4], in[5], in[6], in[7],
+             out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7], std::move(taps),
+             std::move(gated), std::move(streams), std::move(layout), std::move(treeRows), std::move(latentMask)},
             ngramParams(shape, rows.rows, writeHistory, inTree, rows.sequences),
             {rows.bound + (writeHistory ? shape.history() : 0), groups(shape.width()), rows.sequences},
             {kThreads, 1, 1});

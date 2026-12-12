@@ -28,6 +28,7 @@
 #include "../../../runtime/ops/HyperConnection.hpp"
 #include "../../../runtime/ops/NgramEmbedding.hpp"
 #include "../../../runtime/ops/PagedAttention.hpp"
+#include "../../../runtime/ops/PhotonHierarchy.hpp"
 #include "../../../runtime/ops/RoPE.hpp"
 #include "../../../runtime/ops/Sampling.hpp"
 #include "LinearInputReference.hpp"
@@ -2454,6 +2455,180 @@ void qwen4LoopTest(MetalBackend &backend) {
   }
 }
 
+void qwen4PhotonTest(MetalBackend &backend) {
+  std::mt19937 rng(20261209u);
+  constexpr uint32_t H = 2048, R = 512, K = 128, C1 = 128, P = 4, Chunks = 24, TopK = 5;
+  const double eps = 1e-6;
+  const auto toBf16Vec = [&](const std::vector<float> &src) {
+    std::vector<uint16_t> out(src.size());
+    for (size_t i = 0; i < src.size(); ++i) out[i] = bf16(src[i]);
+    return out;
+  };
+  const auto fromBf16Val = [](uint16_t b) -> double { return double(f32(b)); };
+  const auto nearBf16 = [&](uint16_t got, double want) {
+    return std::fabs(fromBf16Val(got) - want) <= 2e-2 * std::max(1.0, std::fabs(want));
+  };
+
+  const auto chunksEmb = toBf16Vec(randoms(rng, size_t(Chunks) * C1 * H, 0.2f));
+  const auto salW = toBf16Vec(randoms(rng, H, 1.5f));
+  const auto normW = toBf16Vec(randoms(rng, H, 1.0f));
+  const auto downW = toBf16Vec(randoms(rng, size_t(R) * H, 0.08f));
+  const auto upW = toBf16Vec(randoms(rng, size_t(H) * R, 0.08f));
+  const auto recW = toBf16Vec(randoms(rng, size_t(K) * H, 0.12f));
+
+  ops::PhotonEncoderWeights enc{
+      upload(backend, salW), upload(backend, normW), upload(backend, downW), upload(backend, upW),
+      upload(backend, recW),
+  };
+  MetalBuffer bChunks = upload(backend, chunksEmb);
+  MetalBuffer bLatents = upload(backend, std::vector<uint16_t>(size_t(Chunks) * H, 0));
+  MetalBuffer bKeys = upload(backend, std::vector<uint16_t>(size_t(Chunks) * K, 0));
+
+  const auto coarseIn = toBf16Vec(randoms(rng, size_t(3) * H, 0.5f));
+  const auto cNormW = toBf16Vec(randoms(rng, H, 1.0f));
+  const auto cDownW = toBf16Vec(randoms(rng, size_t(R) * H, 0.08f));
+  const auto cUpW = toBf16Vec(randoms(rng, size_t(P) * H * R, 0.08f));
+  const auto cOutNormW = toBf16Vec(randoms(rng, H, 0.02f));
+  ops::PhotonConditionerWeights cond{
+      upload(backend, cNormW), upload(backend, cDownW), upload(backend, cUpW), upload(backend, cOutNormW),
+  };
+  MetalBuffer bCoarse = upload(backend, coarseIn);
+  MetalBuffer bPrefixOut = upload(backend, std::vector<uint16_t>(size_t(3) * P * H, 0));
+
+  const auto qKeyVec = toBf16Vec(randoms(rng, K, 0.3f));
+  MetalBuffer bQKey = upload(backend, qKeyVec);
+  MetalBuffer bScores = upload(backend, std::vector<float>(Chunks, 0.0f));
+  MetalBuffer bTopIdx = upload(backend, std::vector<uint32_t>(TopK, 0u));
+  MetalBuffer bTopScr = upload(backend, std::vector<float>(TopK, 0.0f));
+
+  const std::vector<uint32_t> scatterRows{2u, 7u, 11u};
+  MetalBuffer bScatterRows = upload(backend, scatterRows);
+  MetalBuffer bHiddenDst = upload(backend, std::vector<uint16_t>(size_t(16) * H, 0x3C00u));
+
+  CommandGraph graph;
+  ops::PhotonHierarchy::addSummarize(graph, bChunks, enc, bLatents, bKeys, Chunks, C1, H, R, K, true);
+  ops::PhotonHierarchy::addConditionPrefix(graph, bCoarse, cond, bPrefixOut, 3, P, H, R);
+  ops::PhotonHierarchy::addSemanticRecall(graph, bQKey, bKeys, bScores, bTopIdx, bTopScr, Chunks, K, TopK, true);
+  ops::PhotonHierarchy::addScatterLatentRows(graph, backend.view(bLatents, 0, size_t(3) * H * 2), bScatterRows,
+                                             bHiddenDst, 3, H);
+  run(backend, graph);
+
+  const auto gotLat = download<uint16_t>(bLatents, size_t(Chunks) * H);
+  const auto gotKeys = download<uint16_t>(bKeys, size_t(Chunks) * K);
+  bool okLat = true, okKey = true;
+  std::vector<std::pair<double, uint32_t>> refSim;
+
+  for (uint32_t c = 0; c < Chunks; ++c) {
+    std::vector<double> sc(C1, 0.0);
+    double maxS = -1e30;
+    for (uint32_t t = 0; t < C1; ++t) {
+      double dot = 0.0;
+      for (uint32_t d = 0; d < H; ++d)
+        dot += fromBf16Val(chunksEmb[(size_t(c) * C1 + t) * H + d]) * fromBf16Val(salW[d]);
+      sc[t] = dot / std::sqrt(double(H));
+      maxS = std::max(maxS, sc[t]);
+    }
+    double sumE = 0.0;
+    for (uint32_t t = 0; t < C1; ++t) {
+      sc[t] = std::exp(sc[t] - maxS);
+      sumE += sc[t];
+    }
+    for (uint32_t t = 0; t < C1; ++t) sc[t] /= sumE;
+
+    std::vector<double> u(H, 0.0), n(H, 0.0);
+    double sq = 0.0;
+    for (uint32_t d = 0; d < H; ++d) {
+      double acc = 0.0;
+      for (uint32_t t = 0; t < C1; ++t)
+        acc += (0.5 / double(C1) + 0.5 * sc[t]) * fromBf16Val(chunksEmb[(size_t(c) * C1 + t) * H + d]);
+      u[d] = acc;
+      sq += acc * acc;
+    }
+    const double invRms = 1.0 / std::sqrt(sq / double(H) + eps);
+    for (uint32_t d = 0; d < H; ++d) n[d] = u[d] * invRms * fromBf16Val(normW[d]);
+
+    std::vector<double> z(R, 0.0);
+    for (uint32_t r = 0; r < R; ++r) {
+      double acc = 0.0;
+      for (uint32_t d = 0; d < H; ++d) acc += fromBf16Val(downW[size_t(r) * H + d]) * n[d];
+      z[r] = acc / (1.0 + std::exp(-acc));
+    }
+    for (uint32_t d = 0; d < H; ++d) {
+      double acc = u[d];
+      for (uint32_t r = 0; r < R; ++r) acc += fromBf16Val(upW[size_t(d) * R + r]) * z[r];
+      okLat &= nearBf16(gotLat[size_t(c) * H + d], acc);
+    }
+
+    std::vector<double> kRaw(K, 0.0);
+    double kSq = 0.0;
+    for (uint32_t k = 0; k < K; ++k) {
+      double acc = 0.0;
+      for (uint32_t d = 0; d < H; ++d) acc += fromBf16Val(recW[size_t(k) * H + d]) * n[d];
+      kRaw[k] = acc;
+      kSq += acc * acc;
+    }
+    const double invK = 1.0 / std::sqrt(std::max(kSq, 1e-12));
+    double sim = 0.0;
+    for (uint32_t k = 0; k < K; ++k) {
+      okKey &= nearBf16(gotKeys[size_t(c) * K + k], kRaw[k] * invK);
+      sim += fromBf16Val(qKeyVec[k]) * fromBf16Val(gotKeys[size_t(c) * K + k]);
+    }
+    refSim.push_back({sim, c});
+  }
+  check(okLat, "PHOTON chunk summarize latents match FP64 oracle");
+  check(okKey, "PHOTON chunk summarize L2-normalized recall keys match FP64 oracle");
+
+  std::stable_sort(refSim.begin(), refSim.end(), [](auto a, auto b) { return a.first > b.first; });
+  std::vector<uint32_t> wantTop;
+  for (uint32_t i = 0; i < TopK; ++i) wantTop.push_back(refSim[i].second);
+  std::sort(wantTop.begin(), wantTop.end());
+  const auto gotTop = download<uint32_t>(bTopIdx, TopK);
+  check(gotTop == wantTop, "PHOTON semantic recall Top-K chronological indices match FP64 oracle");
+
+  const auto gotScatter = download<uint16_t>(bHiddenDst, size_t(16) * H);
+  bool okScatter = true;
+  for (size_t i = 0; i < scatterRows.size(); ++i)
+    for (uint32_t d = 0; d < H; ++d)
+      okScatter &= (gotScatter[size_t(scatterRows[i]) * H + d] == gotLat[i * H + d]);
+  check(okScatter, "PHOTON scatter latent rows exact BF16 copy");
+
+  // Neutral PLE masked gate test: rows with bit=1 in latentMask must emit exact 0
+  constexpr uint32_t PleRows = 8, Streams = 4, Width = Streams * H;
+  const ops::NgramShape nShape{H, Streams, 4, 3};
+  MetalBuffer pKey = upload(backend, toBf16Vec(randoms(rng, size_t(PleRows) * Width, 0.5f)));
+  MetalBuffer pVal = upload(backend, toBf16Vec(randoms(rng, size_t(PleRows) * H, 0.5f)));
+  MetalBuffer pStr = upload(backend, randoms(rng, size_t(PleRows) * Width, 0.5f));
+  const NormWeights pKN{upload(backend, randoms(rng, Width, 1.0f)), true};
+  const NormWeights pQN{upload(backend, randoms(rng, Width, 1.0f)), true};
+  const NormWeights pCN{upload(backend, randoms(rng, Width, 1.0f)), true};
+  const uint32_t maskWord = (1u << 1) | (1u << 4) | (1u << 6);
+  MetalBuffer pMask = upload(backend, std::vector<uint32_t>{maskWord});
+  MetalBuffer pGatedRef = upload(backend, std::vector<float>(size_t(PleRows) * Width, 1.0f));
+  MetalBuffer pConvRef = upload(backend, std::vector<uint16_t>(size_t(PleRows) * Width, 1u));
+  MetalBuffer pGatedM = upload(backend, std::vector<float>(size_t(PleRows) * Width, 1.0f));
+  MetalBuffer pConvM = upload(backend, std::vector<uint16_t>(size_t(PleRows) * Width, 1u));
+
+  CommandGraph pleGraph;
+  ops::NgramEmbedding::addGate(pleGraph, pKey, pVal, pStr, pKN, pQN, pCN, pGatedRef, pConvRef, nShape, PleRows);
+  ops::NgramEmbedding::addGateMasked(pleGraph, pKey, pVal, pStr, pKN, pQN, pCN, pMask, pGatedM, pConvM, nShape, PleRows);
+  run(backend, pleGraph);
+
+  const auto gRef = download<float>(pGatedRef, size_t(PleRows) * Width);
+  const auto gMask = download<float>(pGatedM, size_t(PleRows) * Width);
+  const auto cRef = download<uint16_t>(pConvRef, size_t(PleRows) * Width);
+  const auto cMask = download<uint16_t>(pConvM, size_t(PleRows) * Width);
+  bool okPleMask = true;
+  for (uint32_t r = 0; r < PleRows; ++r) {
+    const bool isLatent = (maskWord & (1u << r)) != 0;
+    for (uint32_t c = 0; c < Width; ++c) {
+      const size_t idx = size_t(r) * Width + c;
+      if (isLatent) okPleMask &= (gMask[idx] == 0.0f && cMask[idx] == 0u);
+      else okPleMask &= (gMask[idx] == gRef[idx] && cMask[idx] == cRef[idx]);
+    }
+  }
+  check(okPleMask, "Neutral PLE masked gate zeros latent rows and preserves non-latent rows bit-identically");
+}
+
 } // namespace
 
 int main(int argc, const char *argv[]) {
@@ -2530,6 +2705,7 @@ int main(int argc, const char *argv[]) {
         qsaSelectRefusesNarrowScratch(backend);
         streamMeanTest(backend);
         qwen4LoopTest(backend);
+        qwen4PhotonTest(backend);
         pleHashTest(backend);
         pleHashPackedLanes(backend);
         pleHashTreeRows(backend);

@@ -13,7 +13,9 @@
 
 #include <cstdint>
 #include <array>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -249,6 +251,9 @@ struct DFlashDraftWeights final {
   // The mask token's BF16 embedding the checkpoint ships, or none
   // (kDraftMaskEmbedding).
   metal::MetalBuffer maskEmbedding;
+  // Optional distilled self-context bridge ([hidden, 2 * hidden] af4g64) for
+  // 2-step chained DFlash2 drafting.
+  std::optional<ops::Projection> chainedContextProjection;
   std::vector<WeightFileRecord> files;
   uint64_t actualAllocatedBytes = 0;
 };
@@ -331,6 +336,18 @@ public:
   void addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buffers, const DFlashDraftStep &step) const;
   void addSelection(metal::CommandGraph &graph, const ops::DraftSelectorBuffers &buffers,
                     const DFlashDraftStep &step) const;
+  // Zero-sync GPU 2nd-step chained DFlash2 continuation (depth 8..14):
+  // temporarily writes 7 tentative context KV rows per lane (saving & restoring
+  // those 7 ring slots), runs a 2nd DFlash2 forward + top-16 selection, and
+  // grafts calibrated continuation tokens onto Step 1's best depth-7 leaf.
+  using DraftEmbedFn =
+      std::function<void(metal::CommandGraph &, const metal::MetalBuffer &, const metal::MetalBuffer &, uint32_t)>;
+  void addChainedStep(metal::CommandGraph &graph, const DFlashDecodeBuffers &buffers,
+                      const ops::DraftSelectorBuffers &selection, const metal::MetalBuffer &draftInputTokens,
+                      const metal::MetalBuffer &contextProjected, const metal::MetalBuffer &contextHidden,
+                      const metal::MetalBuffer &contextKv, const metal::MetalBuffer &chainScratch,
+                      const DFlashDraftStep &step, uint32_t activeMask, float minLeafEstimate,
+                      const DraftEmbedFn &embedTokens) const;
   // Sets each of `lanes` lanes' mask rows of the draft input `rows` (all but
   // its anchor's, row 0 of its draftQueryRows) to the mask embedding the
   // checkpoint ships; without one they keep the target table's row.
@@ -363,6 +380,7 @@ private:
   const ops::Projection &head_;
   ops::DraftVocabulary subset_;
   ops::LogitFinishValues finish_;
+  ops::StopTokens stopTokens_;
   // The head's rows of the subset's tokens.
   ops::Projection subsetHead_;
   // Each layer's key and value rows of its QKV projection, views of its

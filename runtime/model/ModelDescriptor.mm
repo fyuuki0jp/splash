@@ -1072,6 +1072,73 @@ void configureQwen4Loop(Qwen4ExpLayout &layout, DFlashDraftLayout *draft) {
   }
 }
 
+void configureQwen4Photon(Qwen4ExpLayout &layout) {
+  const char *env = std::getenv("SPLASH_PHOTON_ADAPTER");
+  if (!env || !*env) return;
+  const std::string_view spec(env);
+  if (spec == "0" || spec == "off" || spec == "none") return;
+
+  std::filesystem::path dir(spec);
+  if (dir.filename() == "photon_adapter_mlx.json" || dir.filename() == "photon_adapter_mlx.safetensors")
+    dir = dir.parent_path();
+  const std::filesystem::path manifestPath = dir / "photon_adapter_mlx.json";
+  const std::filesystem::path weightsPath = dir / "photon_adapter_mlx.safetensors";
+  std::string sha256;
+  NSDictionary *manifest = readObject(manifestPath, "Qwen4 PHOTON manifest", &sha256);
+  requireEqual(requireString(manifest, @"format", "PHOTON manifest format"), "splash_photon_v1",
+               "PHOTON adapter", "PHOTON manifest format");
+  requireNumbers(manifest, "PHOTON adapter", "PHOTON manifest", {{"hidden_size", layout.hiddenSize}});
+
+  const uint32_t rank = requireWhole(manifest[@"rank"], "PHOTON manifest rank");
+  const uint32_t recallDim = requireWhole(manifest[@"recall_dim"], "PHOTON manifest recall_dim");
+  const uint32_t c1 = requireWhole(manifest[@"l1_chunk_tokens"], "PHOTON manifest l1_chunk_tokens");
+  const uint32_t c2 = requireWhole(manifest[@"l2_chunk_latents"], "PHOTON manifest l2_chunk_latents");
+  const uint32_t pLat = requireWhole(manifest[@"prefix_latents"], "PHOTON manifest prefix_latents");
+  if (!rank || rank > 512 || !recallDim || recallDim > 128 || !c1 || c1 > 256 || !c2 || c2 > 256 || !pLat || pLat > 16)
+    throw std::invalid_argument("unsupported Qwen4 PHOTON manifest dimensions");
+
+  const std::string dirStr = dir.string();
+  if (dirStr.size() >= layout.photonAdapterPath.size())
+    throw std::invalid_argument("SPLASH_PHOTON_ADAPTER path exceeds maximum length");
+
+  std::error_code sizeError;
+  const uint64_t adapterBytes = std::filesystem::file_size(weightsPath, sizeError);
+  if (sizeError || !adapterBytes)
+    throw std::invalid_argument("could not stat " + weightsPath.string());
+
+  NSString *nativeWeightsPath = [NSString stringWithUTF8String:weightsPath.c_str()];
+  NSError *weightsReadError = nil;
+  NSData *weightsData = nativeWeightsPath
+                            ? [NSData dataWithContentsOfFile:nativeWeightsPath
+                                                     options:NSDataReadingMappedIfSafe
+                                                       error:&weightsReadError]
+                            : nil;
+  if (!weightsData)
+    throw std::invalid_argument("could not read " + weightsPath.string());
+  const std::string weightsSha = weightDigest(
+      std::span<const uint8_t>(static_cast<const uint8_t *>(weightsData.bytes), weightsData.length));
+  const std::string combinedSeed = sha256 + ":" + weightsSha;
+  const std::string combinedSha = weightDigest(
+      std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(combinedSeed.data()), combinedSeed.size()));
+
+  const SafetensorsCheckpoint ckpt(dir);
+  const SourceTensor &l1Down = ckpt.require("l1_down.weight");
+  if (l1Down.dtype != "BF16" || l1Down.shape != std::vector<uint64_t>{rank, layout.hiddenSize})
+    throw std::invalid_argument("Qwen4 PHOTON adapter l1_down.weight has unexpected shape or dtype");
+
+  layout.photonRank = rank;
+  layout.photonRecallDim = recallDim;
+  layout.photonL1ChunkTokens = c1;
+  layout.photonL2ChunkLatents = c2;
+  layout.photonPrefixLatents = pLat;
+  layout.photonAdapterBytes = adapterBytes;
+  layout.photonAdapterPath.fill('\0');
+  std::memcpy(layout.photonAdapterPath.data(), dirStr.data(), dirStr.size());
+  layout.photonAdapterSha256.fill('\0');
+  std::memcpy(layout.photonAdapterSha256.data(), combinedSha.data(),
+              std::min(combinedSha.size(), layout.photonAdapterSha256.size() - 1));
+}
+
 // The descriptor, named name, of an upstream model of the family its text
 // config's model type names, from the source formats its record names, with
 // each config checked: the target's, as those formats require, its vision
@@ -1129,8 +1196,10 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
       layout.experts = ggufRoutedExperts(text, layout);
     if (draft && layout.draftChoosesMaskToken()) layout.maskToken = draftMaskToken(draft, layout);
     if (draft) dflashLayout = readDraftLayout(draft, layout);
-    if constexpr (std::is_same_v<std::decay_t<decltype(layout)>, Qwen4ExpLayout>)
+    if constexpr (std::is_same_v<std::decay_t<decltype(layout)>, Qwen4ExpLayout>) {
       configureQwen4Loop(layout, draft ? &dflashLayout : nullptr);
+      configureQwen4Photon(layout);
+    }
   }, *target);
   // The family's tower, projecting into its text model's width.
   const ops::VisionLayout vision = std::visit(
@@ -1267,6 +1336,9 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
     if (const auto *q4 = std::get_if<Qwen4ExpLayout>(&result.target); q4 && q4->isLooped()) {
       sourceIdentity = weightDigest(sourceIdentity + ":loop:" + std::string(q4->loopSha256()) + ":T" +
                                     std::to_string(q4->loopPasses) + ":cd" + std::to_string(q4->loopCdOmega));
+    }
+    if (const auto *q4 = std::get_if<Qwen4ExpLayout>(&result.target); q4 && q4->hasPhoton()) {
+      sourceIdentity = weightDigest(sourceIdentity + ":photon:" + std::string(q4->photonSha256()));
     }
     result.sourceIdentity = std::move(sourceIdentity);
     if (!result.valid()) throw std::invalid_argument("incompatible target and draft model");

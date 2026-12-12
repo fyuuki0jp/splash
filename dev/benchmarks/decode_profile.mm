@@ -83,8 +83,10 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -576,7 +578,9 @@ struct Answer final {
 };
 
 void prefill(model::Runtime &executor, Lane &lane,
-             std::span<const uint32_t> prompt, const Answer &answer) {
+             std::span<const uint32_t> prompt, const Answer &answer,
+             std::vector<uint32_t> *emittedOut = nullptr,
+             std::shared_ptr<const model::PhotonCompressedPrompt> photonPrompt = {}) {
   EngineRequest request;
   request.id = lane.id;
   request.prompt.assign(prompt.begin(), prompt.end());
@@ -586,6 +590,7 @@ void prefill(model::Runtime &executor, Lane &lane,
   request.thinkingBudget = answer.thinking;
   lane.answered = 0;
   lane.answerCycles = 0;
+  lane.finished = false;
   // A prompt that begins again holds its units from its first page.
   lane.position = 0;
   if (lane.windowFrom) {
@@ -594,6 +599,7 @@ void prefill(model::Runtime &executor, Lane &lane,
     ++lane.pageTableRevision;
     lane.firstChanged = 0;
   }
+  executor.attachPhotonPrompt(lane.id, std::move(photonPrompt));
   executor.beginColdRequest(request.modelView(), lane.stateLane);
   uint32_t offset = 0;
   while (offset < prompt.size()) {
@@ -616,6 +622,11 @@ void prefill(model::Runtime &executor, Lane &lane,
       throw std::runtime_error("prefill consumed the wrong row count");
     if (!results[0].failure.empty())
       throw std::runtime_error(results[0].failure);
+    if (emittedOut && !results[0].outputTokens.empty())
+      emittedOut->insert(emittedOut->end(), results[0].outputTokens.begin(), results[0].outputTokens.end());
+    lane.answered += static_cast<uint32_t>(results[0].outputTokens.size());
+    if (results[0].finished || lane.answered >= lane.budget)
+      lane.finished = true;
     offset += count;
   }
   lane.position = prompt.size();
@@ -714,6 +725,9 @@ int main(int argc, char **argv) {
       model::ModelLoadOptions loadOptions;
       bool textOptions = false;
       std::string dispatchList;
+      std::string dumpHyperCalib;
+      std::string dumpGeneratedTokens;
+      bool photonCompress = false;
       model::VerifyRows verifyRows = model::VerifyRows::Auto;
       std::optional<uint32_t> stepRows;
       // Rows a lane every step takes at every width (--lane-rows), in place
@@ -867,6 +881,18 @@ int main(int argc, char **argv) {
         } else if (option == "--dispatch-list") {
           dispatchList = argv[index + 1];
           textOptions = true;
+        } else if (option == "--dump-hyper-calib") {
+          dumpHyperCalib = argv[index + 1];
+          textOptions = true;
+        } else if (option == "--dump-generated-tokens") {
+          dumpGeneratedTokens = argv[index + 1];
+          textOptions = true;
+        } else if (option == "--photon-compress") {
+          const std::string_view value(argv[index + 1]);
+          if (value != "on" && value != "off")
+            throw std::invalid_argument("--photon-compress takes on or off");
+          photonCompress = value == "on";
+          textOptions = true;
 
         } else if (option == "--images")
           grids = parseGrids(argv[index + 1]);
@@ -898,8 +924,15 @@ int main(int argc, char **argv) {
       ops::ExecutionPlans operators(backend.capabilities(), int8Activations.value_or(descriptor.activations()));
 
       // Enough Page32 pages for each width's lanes of prompt plus generated rows.
+      const model::PhotonContextConfig photonCfg = model::PhotonContextManager::configFromEnv();
+      const auto *qwen4Target = std::get_if<model::Qwen4ExpWeights>(&model.target);
+      const bool willPhotonCompress =
+          photonCompress && photonCfg.mode != model::PhotonMode::Off && qwen4Target && qwen4Target->photon &&
+          promptTokens > photonCfg.exactThresholdTokens;
+      const uint32_t physicalPromptTokens =
+          willPhotonCompress ? std::min<uint32_t>(promptTokens, photonCfg.maxPhysicalTokens) : promptTokens;
       const uint32_t pagesPerLane =
-          (promptTokens + std::max(answer.tokens, kAnswerTokens) + model::ExecutionLimits::targetVerifyRows) /
+          (physicalPromptTokens + std::max(answer.tokens, kAnswerTokens) + model::ExecutionLimits::targetVerifyRows) /
               kv::kPageTokens +
           2;
       // Whole extents of the largest size the pool rule picks, as a large
@@ -988,7 +1021,27 @@ int main(int argc, char **argv) {
         lanes[index] = {index + 1, index, 0, pageRange(first, pagesPerLane), windows, windows};
       }
       // Lane `index`'s prompt.
+      std::vector<std::shared_ptr<const model::PhotonCompressedPrompt>> compressedPrompts(prompts.size());
+      if (photonCompress) {
+        for (size_t pIdx = 0; pIdx < prompts.size(); ++pIdx) {
+          const size_t origLen = prompts[pIdx].size();
+          if (auto comp = executor.compressLogicalPrompt(prompts[pIdx])) {
+            std::printf("PHOTON compressed prompt %zu: logical %llu -> physical %zu tokens "
+                        "(L1=%u, L2=%u, recalled=%zu chunks) in %.2f ms (%.1fK tok/s)\n",
+                        pIdx, static_cast<unsigned long long>(comp->logicalTokenCount), comp->physicalTokens.size(),
+                        comp->l1LatentCount, comp->l2SuperLatentCount, comp->recalledChunkIndices.size(),
+                        comp->compressionMilliseconds,
+                        double(origLen) / std::max(comp->compressionMilliseconds, 1e-3));
+            auto shared = std::make_shared<const model::PhotonCompressedPrompt>(std::move(*comp));
+            prompts[pIdx] = shared->physicalTokens;
+            compressedPrompts[pIdx] = std::move(shared);
+          }
+        }
+      }
       const auto promptOf = [&](uint32_t index) -> std::vector<uint32_t> & { return prompts[index % prompts.size()]; };
+      const auto compressedOf = [&](uint32_t index) -> std::shared_ptr<const model::PhotonCompressedPrompt> {
+        return compressedPrompts[index % compressedPrompts.size()];
+      };
       std::vector<uint32_t> &prompt = prompts.front();
       // Under a thinking budget a Qwen answer thinks: a prompt's empty
       // thinking block stays open, and the budget's end is "\n\n</think>".
@@ -1007,7 +1060,7 @@ int main(int argc, char **argv) {
         backend.beginServing();
         uint64_t created = 0;
         for (uint32_t width = 1; width <= widths; ++width) {
-          prefill(executor, lanes[width - 1], promptOf(width - 1), answer);
+          prefill(executor, lanes[width - 1], promptOf(width - 1), answer, nullptr, compressedOf(width - 1));
           const std::span<Lane> active(lanes.data(), width);
           for (uint32_t rows = width; rows <= width * model::ExecutionLimits::targetVerifyRows; ++rows) {
             model::RuntimeInstrumentation::forceStepRows(executor, rows);
@@ -1021,7 +1074,7 @@ int main(int argc, char **argv) {
             for (Lane &lane : active)
               if (lane.finished) {
                 executor.end(lane.id);
-                prefill(executor, lane, promptOf(lane.stateLane), answer);
+                prefill(executor, lane, promptOf(lane.stateLane), answer, nullptr, compressedOf(lane.stateLane));
                 lane.finished = false;
               }
           }
@@ -1032,21 +1085,158 @@ int main(int argc, char **argv) {
         return created ? 1 : 0;
       }
 
+      if (!dumpHyperCalib.empty()) {
+        if (prompt.size() <= 32 || (prompt.size() % 2048 != 0 && prompt.size() % 2048 <= 32))
+          throw std::invalid_argument("--dump-hyper-calib requires each 2048-row prefill chunk to exceed 32 tokens");
+        const auto bf16ToF32 = [](uint16_t b) noexcept {
+          return std::bit_cast<float>(static_cast<uint32_t>(b) << 16);
+        };
+        const auto f32ToBf16 = [](float v) noexcept -> uint16_t {
+          uint32_t u = std::bit_cast<uint32_t>(v);
+          u += 0x7FFFu + ((u >> 16) & 1u);
+          return static_cast<uint16_t>(u >> 16);
+        };
+        BackendInstrumentation::snapshotEvery(backend, "hyper_connection_mix", 2);
+        prefill(executor, lanes[0], prompt, answer);
+        BackendInstrumentation::snapshotEvery(backend, {}, 0);
+        const std::vector<metal::DispatchSnapshot> normSnaps = BackendInstrumentation::takeSnapshots(backend);
+        executor.end(lanes[0].id);
+
+        BackendInstrumentation::snapshotEvery(backend, "hyper_connection_mix", 1);
+        prefill(executor, lanes[0], prompt, answer);
+        BackendInstrumentation::snapshotEvery(backend, {}, 0);
+        const std::vector<metal::DispatchSnapshot> gateSnaps = BackendInstrumentation::takeSnapshots(backend);
+        executor.end(lanes[0].id);
+
+        BackendInstrumentation::snapshotEvery(backend, "hyper_connection_combine", 0);
+        prefill(executor, lanes[0], prompt, answer);
+        BackendInstrumentation::snapshotEvery(backend, {}, 0);
+        const std::vector<metal::DispatchSnapshot> weightSnaps = BackendInstrumentation::takeSnapshots(backend);
+        executor.end(lanes[0].id);
+
+        if (normSnaps.size() != gateSnaps.size() || normSnaps.empty())
+          throw std::runtime_error("unexpected hyper_connection_mix snapshot count");
+        uint32_t params0[5] = {};
+        std::memcpy(params0, normSnaps[0].parameters.data(), std::min(sizeof(params0), normSnaps[0].parameters.size()));
+        const uint32_t hidden = params0[1], streams = params0[2];
+        const uint32_t chunks = static_cast<uint32_t>((prompt.size() + 2047) / 2048);
+        if (normSnaps.size() % chunks != 0 || weightSnaps.size() % chunks != 0)
+          throw std::runtime_error("hyper snapshot counts are not divisible by prefill chunks");
+        const uint32_t mixesPerChunk = static_cast<uint32_t>(normSnaps.size() / chunks);
+        const uint32_t combinesPerChunk = static_cast<uint32_t>(weightSnaps.size() / chunks);
+        const uint32_t totalTokens = static_cast<uint32_t>(prompt.size());
+
+        std::vector<uint16_t> mixedAll(uint64_t{mixesPerChunk} * totalTokens * hidden);
+        uint32_t rowCursor = 0;
+        for (uint32_t c = 0; c < chunks; ++c) {
+          const uint32_t chunkTokens = std::min<uint32_t>(2048, totalTokens - rowCursor);
+          for (uint32_t m = 0; m < mixesPerChunk; ++m) {
+            const auto &ns = normSnaps[c * mixesPerChunk + m];
+            const auto &gs = gateSnaps[c * mixesPerChunk + m];
+            const uint64_t needBytes = uint64_t{chunkTokens} * streams * hidden * sizeof(uint16_t);
+            if (ns.buffer.size() < needBytes || gs.buffer.size() < needBytes)
+              throw std::runtime_error("short hyper_connection_mix buffer snapshot");
+            const auto *np = reinterpret_cast<const uint16_t *>(ns.buffer.data());
+            const auto *gp = reinterpret_cast<const uint16_t *>(gs.buffer.data());
+            uint16_t *dst = mixedAll.data() + (uint64_t{m} * totalTokens + rowCursor) * hidden;
+            for (uint32_t r = 0; r < chunkTokens; ++r) {
+              const uint64_t base = uint64_t{r} * streams * hidden;
+              for (uint32_t d = 0; d < hidden; ++d) {
+                float sum = 0.0f;
+                for (uint32_t s = 0; s < streams; ++s) {
+                  const float nv = bf16ToF32(np[base + s * hidden + d]);
+                  const float gv = bf16ToF32(gp[base + s * hidden + d]);
+                  sum += nv / (1.0f + std::exp(-gv));
+                }
+                dst[uint64_t{r} * hidden + d] = f32ToBf16(sum / float(streams));
+              }
+            }
+          }
+          rowCursor += chunkTokens;
+        }
+
+        std::vector<float> injectAll(uint64_t{combinesPerChunk} * totalTokens * streams);
+        rowCursor = 0;
+        for (uint32_t c = 0; c < chunks; ++c) {
+          const uint32_t chunkTokens = std::min<uint32_t>(2048, totalTokens - rowCursor);
+          for (uint32_t m = 0; m < combinesPerChunk; ++m) {
+            const auto &ws = weightSnaps[c * combinesPerChunk + m];
+            const uint64_t needBytes = uint64_t{chunkTokens} * streams * sizeof(float);
+            if (ws.buffer.size() < needBytes)
+              throw std::runtime_error("short hyper_connection_combine weight snapshot");
+            float *dst = injectAll.data() + (uint64_t{m} * totalTokens + rowCursor) * streams;
+            std::memcpy(dst, ws.buffer.data(), needBytes);
+          }
+          rowCursor += chunkTokens;
+        }
+
+        std::ofstream out(dumpHyperCalib, std::ios::binary);
+        if (!out) throw std::runtime_error("cannot open " + dumpHyperCalib);
+        const char magic[8] = {'Q', '4', 'H', 'C', 'A', 'L', '0', '1'};
+        const uint32_t header[5] = {mixesPerChunk, combinesPerChunk, totalTokens, hidden, streams};
+        out.write(magic, sizeof(magic));
+        out.write(reinterpret_cast<const char *>(header), sizeof(header));
+        out.write(reinterpret_cast<const char *>(prompt.data()), totalTokens * sizeof(uint32_t));
+        out.write(reinterpret_cast<const char *>(mixedAll.data()), mixedAll.size() * sizeof(uint16_t));
+        out.write(reinterpret_cast<const char *>(injectAll.data()), injectAll.size() * sizeof(float));
+        if (!out) throw std::runtime_error("failed writing " + dumpHyperCalib);
+        std::printf("dumped hyper calibration: %u mixes, %u combines, %u tokens, hidden %u -> %s\n",
+                    mixesPerChunk, combinesPerChunk, totalTokens, hidden, dumpHyperCalib.c_str());
+        return 0;
+      }
+
+      if (!dumpGeneratedTokens.empty()) {
+        std::ofstream out(dumpGeneratedTokens);
+        if (!out) throw std::runtime_error("cannot open " + dumpGeneratedTokens);
+        uint64_t totalOut = 0;
+        for (size_t pIdx = 0; pIdx < prompts.size(); ++pIdx) {
+          const std::vector<uint32_t> &p = prompts[pIdx];
+          std::vector<uint32_t> seq(p.begin(), p.end());
+          prefill(executor, lanes[0], p, answer, &seq, compressedPrompts[pIdx]);
+          while (!lanes[0].finished && lanes[0].answered < answer.tokens) {
+            BatchPlan plan;
+            plan.kind = WorkKind::Decode;
+            cutWindow(lanes[0]);
+            plan.items.push_back({lanes[0].id, 0, 0});
+            ModelBatchItem item{lanes[0].id, lanes[0].position, 0, lanes[0].pages, lanes[0].pageTableRevision};
+            item.pageTableFirstChanged = lanes[0].firstChanged;
+            item.windowTables = lanes[0].windows;
+            auto results = executor.decode(plan, std::span<const ModelBatchItem>(&item, 1));
+            if (results.size() != 1 || !results[0].failure.empty())
+              throw std::runtime_error(results.empty() ? "empty decode" : results[0].failure);
+            for (uint32_t tok : results[0].outputTokens) seq.push_back(tok);
+            lanes[0].answered += static_cast<uint32_t>(results[0].outputTokens.size());
+            lanes[0].finished = results[0].finished || lanes[0].answered >= lanes[0].budget;
+            lanes[0].position += results[0].outputTokens.size() - results[0].outputTokensWithoutKv;
+          }
+          executor.end(lanes[0].id);
+          for (size_t i = 0; i < seq.size(); ++i)
+            out << (i ? " " : "") << seq[i];
+          out << '\n';
+          totalOut += seq.size();
+          std::printf("generated sequence %zu/%zu: prompt %zu -> total %zu tokens\n",
+                      pIdx + 1, prompts.size(), p.size(), seq.size());
+        }
+        std::printf("dumped %llu total tokens across %zu sequences -> %s\n",
+                    static_cast<unsigned long long>(totalOut), prompts.size(), dumpGeneratedTokens.c_str());
+        return 0;
+      }
+
       // Warm prefill and B1 decode with real work before measuring.
-      prefill(executor, lanes[0], prompt, answer);
+      prefill(executor, lanes[0], prompt, answer, nullptr, compressedOf(0));
       static_cast<void>(decodeCycle(backend, executor, std::span<Lane>(&lanes[0], 1)));
       executor.end(lanes[0].id);
 
       // Prefill: fused timing first, then the attributed replay. Both cover
       // every chunk of the prompt.
       const double prefillBefore = executor.telemetry().totalPrefillGpuSeconds;
-      prefill(executor, lanes[0], prompt, answer);
+      prefill(executor, lanes[0], prompt, answer, nullptr, compressedOf(0));
       const double prefillFused =
           executor.telemetry().totalPrefillGpuSeconds - prefillBefore;
       if (attribute) {
         executor.end(lanes[0].id);
         BackendInstrumentation::setDispatchProfiling(backend, true);
-        prefill(executor, lanes[0], prompt, answer);
+        prefill(executor, lanes[0], prompt, answer, nullptr, compressedOf(0));
         BackendInstrumentation::setDispatchProfiling(backend, false);
         Table prefillTable;
         accumulate(prefillTable,
@@ -1064,7 +1254,7 @@ int main(int argc, char **argv) {
         for (Lane &lane : active)
           if (lane.finished) {
             executor.end(lane.id);
-            prefill(executor, lane, promptOf(lane.stateLane), answer);
+            prefill(executor, lane, promptOf(lane.stateLane), answer, nullptr, compressedOf(lane.stateLane));
             lane.finished = false;
           }
         return timing;
@@ -1193,7 +1383,7 @@ int main(int argc, char **argv) {
       profileExperts("B1", std::span<Lane>(&lanes[0], 1));
       // Add one lane at a time so M16 and M24 paths are measured too.
       for (uint32_t index = 1; index < widths; ++index) {
-        prefill(executor, lanes[index], promptOf(index), answer);
+        prefill(executor, lanes[index], promptOf(index), answer, nullptr, compressedOf(index));
         profileExperts("B" + std::to_string(index + 1), std::span<Lane>(lanes.data(), index + 1));
       }
 

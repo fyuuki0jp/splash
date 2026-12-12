@@ -1,5 +1,6 @@
 #include "ops/DraftSelector.hpp"
 
+#include "metal/abi/DraftChain.h"
 #include "metal/abi/Sampling.h"
 #include "ops/BufferExtent.hpp"
 #include "ops/KernelCalibration.hpp"
@@ -145,6 +146,99 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
              buffers.treeTokens, buffers.trees, buffers.treeScores, buffers.treeSizes, buffers.treeDraws,
              buffers.treeNext, buffers.treeCaps},
             tree, {count, 1, 1}, {kPositions * SPLASH_DRAFT_CANDIDATES, 1, 1});
+}
+
+void DraftSelector::addTop16(metal::CommandGraph &graph, const metal::MetalBuffer &logits,
+                             const metal::MetalBuffer &partialIds, const metal::MetalBuffer &partialValues,
+                             DraftVocabulary vocabulary, uint32_t stride, uint32_t lanes, uint32_t shards) const {
+  if (!lanes || lanes > SPLASH_MAXIMUM_BATCH_WIDTH)
+    throw std::invalid_argument("invalid draft selector batch");
+  if (shards < 2 || shards > kMostShards || (shards & (shards - 1)))
+    throw std::invalid_argument("a draft selector's rows take a power of two of shards, 2 to its most");
+  if (vocabulary.leading > vocabulary.trailing || vocabulary.trailing > vocabulary_ || !vocabulary.columns(vocabulary_))
+    throw std::invalid_argument("a draft's tokens lie in its vocabulary");
+  const uint32_t columns = vocabulary.columns(vocabulary_);
+  if (stride < columns)
+    throw std::invalid_argument("a draft's logits rows hold its tokens' columns");
+  const DraftSelectorWorkspace workspace = DraftSelector::workspace(lanes * kPositions);
+  const uint64_t queryRows = uint64_t{lanes} * SPLASH_DRAFT_QUERY_ROWS;
+  requireBytes(logits, queryRows * stride * sizeof(float), "draft logits");
+  requireBytes(partialIds, workspace.partialIdsBytes, "draft selector partial id");
+  requireBytes(partialValues, workspace.partialValuesBytes, "draft selector partial value");
+  SelectorBatchParams params{};
+  params.lanes = lanes;
+  params.vocabulary = vocabulary_;
+  params.columns = columns;
+  params.stride = stride;
+  params.leading = vocabulary.leading;
+  params.trailing = vocabulary.trailing;
+  params.shards = shards;
+  graph.add("draft_select_top16_sharded", {logits, partialIds, partialValues}, params,
+            {uint64_t{lanes} * kPositions * shards, 1, 1});
+}
+
+void DraftSelector::addChainPrepare(metal::CommandGraph &graph, const DraftSelectorBuffers &selection,
+                                    const metal::MetalBuffer &draftInputTokens, const metal::MetalBuffer &chainState,
+                                    uint32_t lanes, uint32_t activeMask, float minLeafEstimate) const {
+  DraftChainPrepareParams prep{};
+  prep.lanes = lanes;
+  prep.active_mask = activeMask;
+  prep.min_leaf_estimate = minLeafEstimate;
+  std::ranges::copy(stopTokens_.ids, prep.stop_tokens);
+  graph.add("draft_chain_prepare_tokens",
+            {selection.treeTokens, selection.trees, selection.treeScores, selection.treeSizes, draftInputTokens,
+             chainState},
+            prep, {lanes, 1, 1}, {32, 1, 1});
+}
+
+void DraftSelector::addChainBridge(metal::CommandGraph &graph, const metal::MetalBuffer &embedded,
+                                   const metal::MetalBuffer &step1Hidden, const metal::MetalBuffer &step2Hidden0,
+                                   const metal::MetalBuffer &bridgeOut, uint32_t lanes, uint32_t hidden,
+                                   bool hasBridge) {
+  const DraftChainBridgeParams bridgeParams{lanes, hidden, hasBridge ? 1U : 0U};
+  const uint32_t bridgeGroups = (SPLASH_DRAFT_CHAIN_TOKENS * hidden + 255U) / 256U;
+  graph.add("draft_chain_pack_bridge", {embedded, step1Hidden, step2Hidden0, bridgeOut}, bridgeParams,
+            {bridgeGroups, lanes, 1}, {256, 1, 1});
+}
+
+void DraftSelector::addChainRestoreMaskTokens(metal::CommandGraph &graph, const metal::MetalBuffer &chainState,
+                                              const metal::MetalBuffer &draftInputTokens, uint32_t lanes) {
+  graph.add("draft_chain_restore_mask_tokens", {chainState, draftInputTokens}, lanes, {lanes, 1, 1}, {32, 1, 1});
+}
+
+void DraftSelector::addChainRingCopy(metal::CommandGraph &graph, const metal::MetalBuffer &keys,
+                                     const metal::MetalBuffer &values, const metal::MetalBuffer &backupSlice,
+                                     uint32_t kvHeads, uint32_t headDimension, uint32_t startPosition, bool backup) {
+  const DraftChainRingCopyParams copyParams{kvHeads, startPosition, backup ? 1U : 0U};
+  graph.add("draft_chain_ring_copy", {keys, values, backupSlice}, copyParams,
+            {SPLASH_DRAFT_CHAIN_TOKENS, kvHeads, 1}, {headDimension, 1, 1});
+}
+
+void DraftSelector::addChainExtend(metal::CommandGraph &graph, const DraftSelectorBuffers &selection,
+                                   const DraftCodebooks &codebooks, const metal::MetalBuffer &chainState,
+                                   std::span<const DraftTreeLane> lanes, uint32_t shards, float softcap) const {
+  const auto count = static_cast<uint32_t>(lanes.size());
+  DraftChainExtendParams ext{};
+  ext.lanes = count;
+  ext.vocabulary = vocabulary_;
+  ext.shards = shards;
+  ext.softcap = softcap;
+  std::ranges::copy(stopTokens_.ids, ext.stop_tokens);
+  for (uint32_t lane = 0; lane < count; ++lane) {
+    const DraftTreeLane &l = lanes[lane];
+    ext.max_depth[lane] = l.depth;
+    ext.chain_length[lane] = l.chain;
+    ext.slope[lane] = l.calibration.slope;
+    std::ranges::copy(l.calibration.intercepts, ext.intercept[lane]);
+    ext.temperature[lane] = l.temperature;
+    ext.noise[lane][0] = static_cast<uint32_t>(l.noise);
+    ext.noise[lane][1] = static_cast<uint32_t>(l.noise >> 32);
+  }
+  graph.add("draft_chain_extend_tree",
+            {selection.partialIds, selection.partialValues, selection.selectorHidden, codebooks.predecessor,
+             codebooks.successor, chainState, selection.chainTokens, selection.treeTokens, selection.trees,
+             selection.treeScores, selection.treeSizes, selection.treeDraws, selection.treeNext, selection.treeCaps},
+            ext, {count, 1, 1}, {256, 1, 1});
 }
 
 void DraftSelector::addVerifyRows(metal::CommandGraph &graph, const DraftSelectorBuffers &buffers,

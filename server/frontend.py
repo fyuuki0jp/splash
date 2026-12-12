@@ -308,6 +308,21 @@ class Frontend:
         return self.backend.runtime.capabilities.max_context_tokens
 
     @property
+    def _photon_compression_active(self):
+        adapter = os.environ.get("SPLASH_PHOTON_ADAPTER", "").strip()
+        mode = os.environ.get("SPLASH_PHOTON_MODE", "lossless").strip().lower()
+        return bool(adapter) and adapter.lower() not in {"0", "off", "none"} and mode not in {"0", "off", "false"}
+
+    @property
+    def max_logical_context(self):
+        """Logical prompt limit: expanded when PHOTON hierarchical compression
+        is active so long prompts reach the engine for GPU compression before
+        physical KV sizing."""
+        if self._photon_compression_active:
+            return max(self.max_context, 1_048_576)
+        return self.max_context
+
+    @property
     def input_modalities(self):
         """The one list /status, /v1/models and client setup report."""
         return ["text", "image", "pdf"] if self.vision else ["text"]
@@ -1123,9 +1138,19 @@ class Frontend:
         """The output token budget requested under the API's field name. It is
         a ceiling: a request generates up to the end of the context window
         its prompt leaves, all of it when the request names no budget."""
-        if len(prompt_tokens) >= self.max_context:
-            raise ContextLengthError(len(prompt_tokens), self.max_context - 1)
-        remaining = self.max_context - len(prompt_tokens)
+        logical_limit = self.max_logical_context
+        if len(prompt_tokens) >= logical_limit:
+            raise ContextLengthError(len(prompt_tokens), logical_limit - 1)
+        if len(prompt_tokens) >= self.max_context and self._photon_compression_active:
+            raw_budget = os.environ.get("SPLASH_PHOTON_PHYSICAL_BUDGET", "").strip()
+            try:
+                physical_budget = int(raw_budget) if raw_budget else 12288
+            except ValueError:
+                physical_budget = 12288
+            effective_prompt = min(len(prompt_tokens), physical_budget, self.max_context - 1)
+            remaining = max(1, self.max_context - effective_prompt)
+        else:
+            remaining = self.max_context - len(prompt_tokens)
         max_new = remaining if requested is None else requested
         if not isinstance(max_new, int) or isinstance(max_new, bool) or max_new <= 0:
             raise APIError(400, f"{field} must be a positive integer")
